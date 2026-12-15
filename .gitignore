@@ -12,3 +12,12 @@ coverage/
 .local/
 design-review/.runtime/
 main links.txt
+.secrets/
+secrets/
+*.pem
+*.key
+*.p12
+*.pfx
+*.passphrase
+passphrases.txt
+credentials.json

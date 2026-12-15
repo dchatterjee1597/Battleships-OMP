@@ -2,7 +2,7 @@
 
 Private, device-approved Battleships for one community. One SQLite-backed Durable Object owns identities, presence, challenges, up to four simultaneous matches and explicit spectator selections. React/TypeScript/Vite UI; Worker assets and same-origin HTTP/WebSockets. No external auth or database.
 
-Brand: **BATTLESHIPS**. Browser title: **Battleships OMP v1.1**. Retain service `battleships-omp-v1`, class `BattleshipsRoom`, binding `ROOM`, migration tag `v1`, and named community `private-community-v1`.
+Brand and browser title: **Battleships Online**. Retain service `battleships-omp-v1`, class `BattleshipsRoom`, binding `ROOM`, migration tag `v1`, and named community `private-community-v1`.
 
 ## Access and admission
 
@@ -32,7 +32,7 @@ Match ID and membership scope every gameplay action; revision prevents stale fir
 
 ## Persistence and interface
 
-Persist schema version 2 with match records, user spectator selection/notices, and per-match reconnect deadlines in the existing room JSON row. Upgrade v1 state once, preserving all identities and any match, retaining the original JSON in room row 2 as a recovery backup. Reject unknown schema versions. Do not rename/delete the DO or create a new namespace. SQL state commits precede broadcast. Socket attachments restore control after hibernation; missing connections enter normal reconnect handling. One alarm covers all challenge expiries, reconnect deadlines and result cleanup; processing is idempotent.
+Persist schema 3 as individual user, match and challenge records with a version marker in the existing room table. Upgrade v1 and v2 snapshots atomically, preserving all identities and any match, retaining the original JSON in room row 2 as a recovery backup. Reject unknown schema versions. Do not rename/delete the DO or create a new namespace. SQL state commits precede broadcast. Socket attachments restore control after hibernation; missing connections enter normal reconnect handling. One alarm covers all challenge expiries, reconnect deadlines and result cleanup; processing is idempotent.
 
 Extend session responses with admission capacity. Add spectate and leaveSpectating actions, activity/match ID in public presence, community match summaries, server time and reconnect deadlines. Snapshot.match is only the recipient's selected match or null.
 

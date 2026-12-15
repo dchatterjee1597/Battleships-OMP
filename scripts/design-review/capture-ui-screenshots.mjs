@@ -58,7 +58,7 @@ async function shot(page, cells, salvo = false) {
 
 async function capture(page, name, viewport, match = false) {
   await page.setViewportSize(viewport);
-  await expect(page).toHaveTitle('Battleships OMP v1.1');
+  await expect(page).toHaveTitle('Battleships Online');
   await expect(page.locator('body')).not.toContainText(/tideline|battleships club/i);
   if (match) {
     // Open the app's existing disclosure so player and spectator names are reviewable.
@@ -117,13 +117,13 @@ try {
   };
   const admin = await newPage();
   await admin.goto('/admin');
-  await expect(admin).toHaveTitle('Battleships OMP v1.1');
+  await expect(admin).toHaveTitle('Battleships Online');
   if (final) {
     await mkdir(path.join(output, 'qa'), { recursive: true });
     const publicPage = await newPage();
     await publicPage.goto('/');
     await expect(
-      publicPage.getByRole('heading', { name: 'BATTLESHIPS', exact: true }),
+      publicPage.getByRole('heading', { name: 'Battleships Online', exact: true }),
     ).toBeVisible();
     await capture(publicPage, 'qa/desktop-landing', desktop);
     await capture(publicPage, 'qa/mobile-landing', mobile);

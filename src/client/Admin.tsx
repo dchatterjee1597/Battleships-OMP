@@ -78,7 +78,7 @@ export function Admin() {
             </p>
           )}
           <a href="/" className="admin-link">
-            ← Back to Battleships
+            ← Back to Battleships Online
           </a>
         </section>
       </main>

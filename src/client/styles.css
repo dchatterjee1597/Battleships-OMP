@@ -962,10 +962,28 @@ input::placeholder {
   z-index: 2;
   transition: background 0.12s;
 }
-.cell:disabled {
-  opacity: 1;
+.board-row,
+.board-square {
+  display: contents;
 }
-.cell:not(:disabled):hover {
+.board-keyboard-help {
+  position: absolute;
+  clip-path: inset(50%);
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+}
+.board-panel:has(.cell:focus-visible) .board-keyboard-help {
+  position: static;
+  clip-path: none;
+  width: auto;
+  height: auto;
+}
+.cell[aria-disabled='true'] {
+  opacity: 1;
+  cursor: default;
+}
+.cell[aria-disabled='false']:hover {
   background: #c5b99560;
 }
 .cell:focus-visible {

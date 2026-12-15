@@ -1,12 +1,12 @@
 import { DurableObject } from 'cloudflare:workers';
-import { usernameSchema } from '../shared/protocol';
+import { produce } from 'immer';
+import { RoomStorage } from './storage';
+import { callsignKey, usernameSchema } from '../shared/protocol';
 import {
   applyAction,
   cleanExpired,
   connect,
   disconnect,
-  initialState,
-  restoreState,
   playerMatch,
   capacity,
   revoke,
@@ -24,30 +24,18 @@ type Attachment = {
 };
 export class BattleshipsRoom extends DurableObject<Env> {
   private state: RoomState;
+  private store: RoomStorage;
   private sent = new Map<string, string>();
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    ctx.storage.sql.exec(
-      'CREATE TABLE IF NOT EXISTS room (id INTEGER PRIMARY KEY, value TEXT NOT NULL)',
-    );
+    this.store = new RoomStorage(ctx.storage);
     ctx.storage.sql.exec(
       'CREATE TABLE IF NOT EXISTS admin_sessions (hash TEXT PRIMARY KEY, expires INTEGER NOT NULL)',
     );
     ctx.storage.sql.exec(
       'CREATE TABLE IF NOT EXISTS limits (key TEXT PRIMARY KEY, count INTEGER NOT NULL, expires INTEGER NOT NULL)',
     );
-    const row = ctx.storage.sql
-      .exec<{ value: string }>('SELECT value FROM room WHERE id = 1')
-      .toArray()[0];
-    const stored = row ? JSON.parse(row.value) : initialState();
-    this.state = restoreState(stored);
-    if (row && !('schemaVersion' in stored)) {
-      // Retain the original v1 value once. Never overwrite it on subsequent starts.
-      ctx.storage.transactionSync(() => {
-        ctx.storage.sql.exec('INSERT OR IGNORE INTO room(id,value) VALUES(2,?)', row.value);
-        ctx.storage.sql.exec('UPDATE room SET value=? WHERE id=1', JSON.stringify(this.state));
-      });
-    }
+    this.state = this.store.load();
     // Hibernation preserves attachments. A full runtime restart may not preserve sockets.
     const active = new Set(
       ctx.getWebSockets().map((ws) => (ws.deserializeAttachment() as Attachment).connection),
@@ -65,14 +53,12 @@ export class BattleshipsRoom extends DurableObject<Env> {
     });
   }
   private mutate(change: (draft: RoomState) => void) {
-    const draft = structuredClone(this.state);
-    change(draft);
-    draft.version++;
-    this.ctx.storage.sql.exec(
-      'INSERT INTO room(id, value) VALUES(1, ?) ON CONFLICT(id) DO UPDATE SET value=excluded.value',
-      JSON.stringify(draft),
-    );
-    this.state = draft;
+    const next = produce(this.state, (draft) => {
+      change(draft);
+      draft.version++;
+    });
+    this.store.save(this.state, next);
+    this.state = next;
   }
   private limit(key: string, max: number, period: number) {
     const now = Date.now();
@@ -184,7 +170,7 @@ export class BattleshipsRoom extends DurableObject<Env> {
             s.users.some(
               (u) =>
                 ['pending', 'approved'].includes(u.status) &&
-                u.name.toLocaleLowerCase() === name.data.toLocaleLowerCase(),
+                callsignKey(u.name) === callsignKey(name.data),
             )
           )
             throw new HttpError(409, 'That callsign is already registered. Choose another.');
@@ -345,10 +331,8 @@ export class BattleshipsRoom extends DurableObject<Env> {
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer) {
     const a = ws.deserializeAttachment() as Attachment;
     if (this.state.users.find((u) => u.id === a.id)?.connection !== a.connection) return;
-    this.expire();
+    let resync = false;
     try {
-      if (typeof message !== 'string' || message.length > 4096)
-        throw new Error('Invalid message size.');
       const now = Date.now();
       if (now - a.window >= 10_000) {
         a.window = now;
@@ -363,12 +347,17 @@ export class BattleshipsRoom extends DurableObject<Env> {
         await this.schedule();
         return;
       }
+      // Charge every incoming command before validation or snapshot work.
+      if (typeof message !== 'string' || message.length > 4096)
+        throw new Error('Invalid message size.');
       const raw = JSON.parse(message);
+      this.expire();
       if (raw?.type === 'challenge') {
         if (now - a.challengeAt < 2000) throw new Error('Wait a moment before another challenge.');
         a.challengeAt = now;
         ws.serializeAttachment(a);
       }
+      resync = true;
       this.mutate((s) =>
         applyAction(
           s,
@@ -388,7 +377,7 @@ export class BattleshipsRoom extends DurableObject<Env> {
             message: error instanceof Error ? error.message : 'Invalid command.',
           }),
         );
-        ws.send(JSON.stringify(snapshot(this.state, a.id)));
+        if (resync) ws.send(JSON.stringify(snapshot(this.state, a.id)));
       } catch {
         this.drop(ws);
         this.broadcast();

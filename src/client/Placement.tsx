@@ -44,7 +44,8 @@ export function Placement({
     }
   }, [draftKey, fleet, locked]);
   const [selected, setSelected] = useState<ShipId>('carrier');
-  const [vertical, setVertical] = useState(false);
+  const [reserveVertical, setVertical] = useState(false);
+  const vertical = fleet.find((ship) => ship.id === selected)?.vertical ?? reserveVertical;
   const [preview, setPreview] = useState<Placed | null>(null);
   const [message, setMessage] = useState(
     'Drag a vessel onto the grid, or select a vessel and tap its starting cell.',
@@ -116,7 +117,6 @@ export function Placement({
     setPreview(null);
   }
   function rotate() {
-    setVertical((v) => !v);
     const existing = fleet.find((s) => s.id === selected);
     if (existing) {
       const rotated = { ...existing, vertical: !existing.vertical };
@@ -125,9 +125,8 @@ export function Placement({
         setMessage(`${active.name} rotated.`);
       } else {
         setMessage('Cannot rotate here: move the vessel into open water first.');
-        setVertical(existing.vertical);
       }
-    }
+    } else setVertical(!vertical);
   }
   return (
     <div

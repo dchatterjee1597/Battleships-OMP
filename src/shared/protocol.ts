@@ -3,12 +3,14 @@ import type { Fleet, Shot, ShipId } from './game';
 export const usernameSchema = z
   .string()
   .trim()
+  .normalize('NFC')
   .min(2)
   .max(20)
   .regex(
     /^[\p{L}\p{M}\p{N} ._'’-]+$/u,
     'Use letters, numbers, spaces, apostrophes, dots, underscores or hyphens.',
   );
+export const callsignKey = (name: string) => name.normalize('NFKC').toLowerCase().normalize('NFC');
 const placementSchema = z
   .object({
     id: z.enum(['carrier', 'battleship', 'cruiser', 'submarine', 'destroyer']),

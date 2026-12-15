@@ -1,18 +1,19 @@
 // Isolated real Worker / SQLite / WebSocket tests, including a real 90-second alarm.
 import assert from 'node:assert/strict';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
+import { createTestState } from './test-state.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { unstable_dev } from 'wrangler';
 import WebSocket from 'ws';
 
-const persistTo = `.wrangler/community-${randomUUID()}`;
+const state = createTestState();
 const options = {
   ip: '127.0.0.1',
   port: 0,
   inspectorPort: 0,
   local: true,
   persist: true,
-  persistTo,
+  persistTo: state.path,
   logLevel: 'error',
   experimental: { disableExperimentalWarning: true, disableDevRegistry: true, watch: false },
 };
@@ -140,6 +141,22 @@ try {
   await start();
   const admin = await api('/admin/login', { passphrase: 'local-test-admin-not-for-production' });
   assert.equal((await api('/admin/users', undefined, admin.cookie)).data.users.length, 300);
+  const limited = await open(299);
+  let closeCode;
+  limited.ws.once('close', (code) => {
+    closeCode = code;
+  });
+  const offset = limited.messages.length;
+  for (let i = 0; i < 20; i++) {
+    limited.ws.send(Buffer.from([1]));
+    limited.ws.send('x'.repeat(4097));
+  }
+  await until(() => limited.messages.length >= offset + 40);
+  assert.ok(limited.messages.slice(offset).every((message) => message.type === 'error'));
+  limited.ws.send(JSON.stringify({ type: 'ready', ready: false }));
+  await until(() => closeCode !== undefined);
+  assert.equal(closeCode, 4008);
+  console.log('PASS: rejected frames count toward the shared limit without sending snapshots.');
   const people = [];
   for (let i = 0; i < 25; i++) people.push(await open(i));
   assert.equal(people[0].state.match.id, 'legacy-match');
@@ -228,15 +245,24 @@ try {
   assert.equal(resumed3.state.match.winner, 'u3');
   await stop();
   await start(true);
-  const rows = await (await fetch(origin)).json();
+  const { rows, records } = await (await fetch(origin)).json();
   assert.equal(rows.length, 2);
   assert.deepEqual(JSON.parse(rows.find((row) => row.id === 2).value), legacy);
   const stored = JSON.parse(rows.find((row) => row.id === 1).value);
-  assert.equal(stored.schemaVersion, 2);
-  assert.equal(stored.users.find((user) => user.id === 'u2').status, 'revoked');
+  assert.equal(stored.schemaVersion, 3);
+  assert.equal(stored.users, undefined);
+  assert.equal(records.filter((row) => row.kind === 'user').length, 300);
+  assert.equal(
+    JSON.parse(records.find((row) => row.kind === 'user' && row.id === 'u2').value).status,
+    'revoked',
+  );
   console.log(
     'PASS: real timeout, match-local cleanup, recovery across restart, immediate revocation and immutable legacy backup.',
   );
 } finally {
-  await stop();
+  try {
+    await stop();
+  } finally {
+    state.remove();
+  }
 }

@@ -1,10 +1,10 @@
-# Battleships OMP
+# Battleships Online
 
-**Battleships OMP v1.1** is private naval strategy for friends: one approved community, four independent 1v1 matches, explicit spectators and 25 admitted players. No administrator is needed once devices are approved.
+**Battleships Online** is private naval strategy for friends: one approved community, four independent 1v1 matches, explicit spectators and 25 admitted players. No administrator is needed once devices are approved.
 
 The v1.1 implementation is complete. Automated validation covers game rules, privacy, concurrent matches, reconnects, browser compatibility and persistence. Physical iPhone background behavior remains a manual verification item; see the handoff for details.
 
-![Battleships OMP gameplay](design-review/v1.1-implementation/desktop-match.png)
+![Battleships Online gameplay](design-review/v1.1-implementation/desktop-match.png)
 
 ## Run locally
 
@@ -44,14 +44,18 @@ Approval uses the existing one-year browser cookie. Clearing cookies or using an
 | `npm run format:check`     | Source/document formatting                                                                                          |
 | `npm run deploy:check`     | Build and deployment dry-run; does not publish                                                                      |
 
-Install browser binaries once with `npx playwright install chromium firefox webkit`. Tests use local-only public credentials and separate storage. **Never deploy either test configuration or the legacy fixture.** Runtime tests wait for a real 90-second timeout. Browser screenshots/traces go to ignored `test-results/`. Isolated runtime state lives under ignored `.wrangler/`.
+Install browser binaries once with `npx playwright install chromium firefox webkit`. Tests use local-only public credentials and separate storage. **Never deploy either test configuration or the legacy fixture.** Runtime tests wait for a real 90-second timeout. Browser screenshots/traces go to ignored `test-results/`. Automated suites remove their temporary SQLite state after use. Set `BATTLESHIPS_TEST_TMP` to a short writable directory to override the test location.
 
 ## Architecture and compatibility
 
-The Worker still routes to `ROOM.getByName('private-community-v1')`. The existing `BattleshipsRoom` coordinates this bounded community. Its engine maintains independent matches, serializes per-viewer public snapshots, and commits cloned state synchronously before broadcasting. Broadcast suppression avoids unrelated match updates. Hibernating sockets retain identity attachments; alarms resolve deadlines.
+The Worker still routes to `ROOM.getByName('private-community-v1')`. The existing `BattleshipsRoom` coordinates this bounded community. Its engine maintains independent matches, serializes per-viewer public snapshots, and commits changed records synchronously before broadcasting. Broadcast suppression avoids unrelated match updates. Hibernating sockets retain identity attachments; alarms resolve deadlines.
 
-Storage schema version 2 converts legacy room JSON in place on first access and keeps its original value in room row 2. Approval hashes, cookie names, admin session table, Worker name, DO class/binding and migration tag remain unchanged. A code-only rollback to v1 is unsafe after conversion; see the handoff. Public sunk-ship geometry remains derived on read and never changes stored shots.
+Storage schema 3 migrates v1 and v2 snapshots into individual SQLite rows for users, matches and challenges. It preserves an existing recovery copy in room row 2 or saves the original there on upgrade. Approval hashes, cookie names, admin session table, Worker name, DO class/binding and migration tag remain unchanged. A code-only rollback to v1 is unsafe after conversion; see the handoff. Public sunk-ship geometry remains derived on read and never changes stored shots.
 
-The browser title and UI version are v1.1. The service remains `battleships-omp-v1` so the existing URL and community persist. This build does not deploy anything. Review locally and deploy only after an explicit decision, between matches. Do not casually rename the Worker or replace its namespace. Existing invitation/admin secrets remain valid and must never enter client code or logs.
+The website is named Battleships Online. The service remains `battleships-omp-v1` so the existing URL and community persist. This build does not deploy anything. Review locally and deploy only after an explicit decision, between matches. Do not casually rename the Worker or replace its namespace. Existing invitation/admin secrets remain valid and must never enter client code or logs.
 
 See [SPEC.md](SPEC.md) for acceptance requirements and [PROJECT_HANDOFF.md](PROJECT_HANDOFF.md) for validation and rollout notes. Historical design references remain under `design-review/`.
+
+## License
+
+Project code, documentation and project-created artwork are available under the [MIT License](LICENSE). Third-party materials retain their [upstream notices](THIRD_PARTY_NOTICES.md).

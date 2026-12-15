@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Action, Identity, ServerMessage, Snapshot, Session } from '../shared/protocol';
-export async function api<T>(path: string, data?: unknown): Promise<T> {
+export async function api<T>(path: string, data?: unknown, signal?: AbortSignal): Promise<T> {
   const response = await fetch(
     `/api${path}`,
     data === undefined
-      ? {}
+      ? { signal }
       : {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },

@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import type { Identity } from '../shared/protocol';
+import { useEffect, useState, type FormEvent } from 'react';
+import { useSession } from './useSession';
 import { api, useRoom } from './network';
 import { Admin } from './Admin';
 import { Lobby } from './Lobby';
@@ -11,30 +11,10 @@ export function App() {
   const invite = location.pathname.startsWith('/join/')
     ? decodeURIComponent(location.pathname.slice(6))
     : '';
-  const [identity, setIdentity] = useState<Identity | null>(null);
-  const [loaded, setLoaded] = useState(false);
+  const { identity, loaded, failed, refresh } = useSession(!admin);
   const [error, setError] = useState('');
   const [name, setName] = useState('');
   const [joining, setJoining] = useState(false);
-  const refresh = useCallback(() => {
-    void api<{ user: Identity | null }>('/session')
-      .then(({ user }) => {
-        setIdentity(user);
-        setLoaded(true);
-      })
-      .catch((e) => {
-        setError(e.message);
-        setLoaded(true);
-      });
-  }, []);
-  useEffect(() => {
-    if (!admin) refresh();
-  }, [admin, refresh]);
-  useEffect(() => {
-    if (!identity || identity.status === 'approved') return;
-    const timer = setInterval(refresh, 2500);
-    return () => clearInterval(timer);
-  }, [identity?.status, refresh]);
   const room = useRoom(admin ? null : identity, refresh);
   useEffect(() => {
     if (!room.state) return;
@@ -74,11 +54,11 @@ export function App() {
             <CommandMark />
           </span>
           <span>
-            BATTLESHIPS<small>NAVAL STRATEGY</small>
+            Battleships Online<small>NAVAL STRATEGY</small>
           </span>
         </a>
         <div className="topbar-right">
-          <span className="private-label">PRIVATE MULTIPLAYER · OMP V1.1</span>
+          <span className="private-label">PRIVATE MULTIPLAYER</span>
           {identity?.status === 'approved' && !admin ? (
             <span className={`connection ${room.status === 'online' ? 'live' : ''}`}>
               <i />
@@ -100,8 +80,15 @@ export function App() {
       ) : !loaded ? (
         <main className="auth-layout">
           <div className="panel auth-card">
-            <span className="eyebrow">CONNECTING</span>
-            <h1>Preparing command…</h1>
+            <h1 role="status">{failed ? 'Checking your connection…' : 'Preparing command…'}</h1>
+            {failed && (
+              <>
+                <p>We couldn’t check this browser’s access. We’ll try again automatically.</p>
+                <button className="primary" onClick={() => void refresh()}>
+                  Retry now
+                </button>
+              </>
+            )}
           </div>
         </main>
       ) : identity?.status === 'approved' ? (
@@ -173,7 +160,7 @@ export function App() {
         <main className="auth-layout">
           <section className="welcome-copy">
             <span className="eyebrow">PRIVATE MULTIPLAYER NAVAL STRATEGY</span>
-            <h1 className="landing-brand">BATTLESHIPS</h1>
+            <h1 className="landing-brand">Battleships Online</h1>
             <h2 className="landing-tagline">
               Two fleets.
               <br />
@@ -267,9 +254,11 @@ export function App() {
       )}
       <footer className="site-footer">
         <span>
-          BATTLESHIPS <span className="muted">/ STRATEGY AT SEA</span>
+          Battleships Online <span className="muted">/ STRATEGY AT SEA</span>
         </span>
-        <span>PRIVATE MULTIPLAYER · OMP V1.1</span>
+        <span className="license-links">
+          <a href="/licenses.txt">License</a> · <a href="/browser-licenses.txt">Browser notices</a>
+        </span>
       </footer>
     </>
   );

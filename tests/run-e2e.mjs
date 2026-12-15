@@ -1,20 +1,22 @@
-import { randomUUID } from 'node:crypto';
+import { createTestState } from './test-state.mjs';
 import { spawn } from 'node:child_process';
 import { unstable_dev } from 'wrangler';
 
 // Own the runtime outside Playwright's module loader and Windows shell teardown.
-const worker = await unstable_dev('src/server/index.ts', {
-  config: 'tests/wrangler.jsonc',
-  ip: '127.0.0.1',
-  port: 0,
-  inspectorPort: 0,
-  local: true,
-  persist: true,
-  persistTo: `.wrangler/e2e-${randomUUID()}`,
-  logLevel: 'error',
-  experimental: { disableExperimentalWarning: true, disableDevRegistry: true, watch: false },
-});
+const state = createTestState();
+let worker;
 try {
+  worker = await unstable_dev('src/server/index.ts', {
+    config: 'tests/wrangler.jsonc',
+    ip: '127.0.0.1',
+    port: 0,
+    inspectorPort: 0,
+    local: true,
+    persist: true,
+    persistTo: state.path,
+    logLevel: 'error',
+    experimental: { disableExperimentalWarning: true, disableDevRegistry: true, watch: false },
+  });
   console.log('Local browser-test Worker ready.');
   const child = spawn(
     process.execPath,
@@ -34,5 +36,9 @@ try {
     child.once('exit', (code) => resolve(code ?? 1));
   });
 } finally {
-  await worker.stop();
+  try {
+    await worker?.stop();
+  } finally {
+    state.remove();
+  }
 }

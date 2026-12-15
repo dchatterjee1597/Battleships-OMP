@@ -92,8 +92,16 @@ test('private multiplayer lifecycle, secrecy, control transfer, disconnect and r
       ids.push(last.get(p)!.me.id);
     }
     // Returning approved browser remembers identity without typing or another approval.
+    let failures = 2;
+    await page.route('**/api/session', (route) =>
+      failures-- > 0
+        ? route.fulfill({ status: 503, json: { error: 'Temporary outage' } })
+        : route.continue(),
+    );
     await page.reload();
+    await page.getByRole('button', { name: 'Retry now' }).click();
     await expect(page.getByText('Ready room.')).toBeVisible();
+    await page.unroute('**/api/session');
     expect((await context.cookies()).find((c) => c.name === 'tideline_device')?.httpOnly).toBe(
       true,
     );
@@ -135,6 +143,22 @@ test('private multiplayer lifecycle, secrecy, control transfer, disconnect and r
     await ship.click();
     await page.getByRole('button', { name: 'Rotate' }).click();
     await expect(page.locator('.board-ship.vertical')).toHaveCount(1);
+    const firstCell = grid.locator('[data-cell="0"]');
+    await firstCell.focus();
+    await firstCell.press('ArrowRight');
+    await expect(grid.locator('[data-cell="1"]')).toBeFocused();
+    await page.keyboard.press('ArrowDown');
+    await expect(grid.locator('[data-cell="11"]')).toBeFocused();
+    await page.keyboard.press('End');
+    await expect(grid.locator('[data-cell="19"]')).toBeFocused();
+    await page.keyboard.press('Tab');
+    await expect(grid.locator(':focus')).toHaveCount(0);
+    await expect(grid.locator('button[tabindex="0"]')).toHaveCount(1);
+    await page.getByRole('button', { name: 'Randomize Fleet' }).click();
+    const carrierVertical = await grid.locator('.board-ship.vertical[data-ship="carrier"]').count();
+    await expect(page.getByRole('button', { name: 'Rotate' })).toContainText(
+      carrierVertical ? 'Vertical' : 'Horizontal',
+    );
     await noOverflow(page);
     await page.evaluate(() => scrollTo(0, 0));
     await page.screenshot({ path: info.outputPath('placement.png'), fullPage: true });
@@ -360,8 +384,10 @@ test('HTTP authorization, invitation, approval denial and CSRF boundaries', asyn
   browser,
 }) => {
   await page.goto('/');
-  await expect(page).toHaveTitle('Battleships OMP v1.1');
-  await expect(page.getByRole('heading', { name: 'BATTLESHIPS', exact: true })).toBeVisible();
+  await expect(page).toHaveTitle('Battleships Online');
+  await expect(
+    page.getByRole('heading', { name: 'Battleships Online', exact: true }),
+  ).toBeVisible();
   await expect(page.locator('body')).not.toContainText(/tideline|battleships club/i);
   expect((await request.get('/api/admin/users')).status()).toBe(401);
   expect(
