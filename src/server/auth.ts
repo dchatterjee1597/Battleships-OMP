@@ -30,6 +30,22 @@ export class HttpError extends Error {
     super(message);
   }
 }
+export const apiPaths = new Set([
+  '/api/join',
+  '/api/leave',
+  '/api/session',
+  '/api/ws',
+  '/api/report',
+  '/api/solo',
+  '/api/owner',
+]);
+
+// Keep arbitrary paths, query strings and credentials out of diagnostics.
+export function requestLabel(request: Request) {
+  const path = new URL(request.url).pathname;
+  return apiPaths.has(path) ? path : 'unknown route';
+}
+
 export async function body(request: Request): Promise<Record<string, unknown>> {
   if (!request.headers.get('Content-Type')?.startsWith('application/json'))
     throw new HttpError(415, 'JSON required.');
@@ -38,15 +54,30 @@ export async function body(request: Request): Promise<Record<string, unknown>> {
   if (!reader) throw new HttpError(400, 'Request body required.');
   const chunks: Uint8Array[] = [];
   let size = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    size += value.length;
-    if (size > (new URL(request.url).pathname === '/api/report' ? 8192 : 4096)) {
-      await reader.cancel();
-      throw new HttpError(413, 'Request too large.');
+  const limit = new URL(request.url).pathname === '/api/report' ? 8192 : 4096;
+  try {
+    while (true) {
+      // A disconnected upload can reject a pending read with TypeError in workerd.
+      // Only translate failures of the stream itself, never handler exceptions.
+      const { done, value } = await reader.read().catch((error: unknown) => {
+        if (
+          request.signal.aborted ||
+          error instanceof TypeError ||
+          (error instanceof Error && error.name === 'AbortError')
+        )
+          throw new HttpError(400, 'Request interrupted. Please try again.');
+        throw error;
+      });
+      if (done) break;
+      size += value.length;
+      if (size > limit) {
+        await reader.cancel().catch(() => undefined);
+        throw new HttpError(413, 'Request too large.');
+      }
+      chunks.push(value);
     }
-    chunks.push(value);
+  } finally {
+    reader.releaseLock();
   }
   const bytes = new Uint8Array(size);
   let offset = 0;

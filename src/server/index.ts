@@ -1,5 +1,5 @@
 import { timingSafeEqual } from 'node:crypto';
-import { body, HttpError, sameOrigin } from './auth';
+import { apiPaths, body, HttpError, requestLabel, sameOrigin } from './auth';
 async function owner(request: Request, env: Env, supplied: unknown) {
   const secret = env.ADMIN_PASSPHRASE;
   const url = new URL(request.url);
@@ -21,18 +21,7 @@ export default {
       !sameOrigin(request)
     )
       return Response.json({ error: 'Same-origin requests required.' }, { status: 403 });
-    if (
-      api &&
-      ![
-        '/api/join',
-        '/api/leave',
-        '/api/session',
-        '/api/ws',
-        '/api/report',
-        '/api/solo',
-        '/api/owner',
-      ].includes(url.pathname)
-    )
+    if (api && !apiPaths.has(url.pathname))
       return Response.json({ error: 'Endpoint not found.' }, { status: 404 });
     let response: Response;
     try {
@@ -72,7 +61,8 @@ export default {
         ? await env.ROOM.getByName('public-room-v1').fetch(request)
         : await env.ASSETS.fetch(request);
     } catch (error) {
-      if (!(error instanceof HttpError)) console.error('Worker request failed');
+      if (!(error instanceof HttpError))
+        console.error('Worker request failed', requestLabel(request));
       response = Response.json(
         {
           error:

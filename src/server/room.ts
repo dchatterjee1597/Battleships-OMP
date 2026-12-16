@@ -18,7 +18,7 @@ import {
   snapshot,
   type RoomState,
 } from './engine';
-import { body, cookie, hash, HttpError, sessionCookie, token } from './auth';
+import { body, cookie, hash, HttpError, requestLabel, sessionCookie, token } from './auth';
 
 type Attachment = {
   id: string;
@@ -326,7 +326,8 @@ export class BattleshipsRoom extends DurableObject<Env> {
       }
       throw new HttpError(404, 'Endpoint not found.');
     } catch (error) {
-      if (!(error instanceof HttpError)) this.journal.error('Room request', error);
+      if (!(error instanceof HttpError))
+        this.journal.error('Room request ' + requestLabel(request), error);
       return Response.json(
         { error: error instanceof HttpError ? error.message : 'Unable to complete this request.' },
         { status: error instanceof HttpError ? error.status : 500 },
