@@ -1,9 +1,10 @@
 import { test, expect, type Page, type BrowserContext } from '@playwright/test';
 import type { Snapshot } from '../../src/shared/protocol';
-const INVITE = '/join/local-test-invite-not-for-production-1234';
-const ADMIN = 'local-test-admin-not-for-production';
 const last = new WeakMap<Page, Snapshot>();
-function observe(page: Page) {
+let localIp = 0;
+async function observe(page: Page) {
+  const group = ['desktop', 'phone', 'firefox', 'webkit-phone'].indexOf(test.info().project.name);
+  await page.setExtraHTTPHeaders({ 'CF-Connecting-IP': '192.0.2.' + (group * 40 + ++localIp) });
   page.on('websocket', (ws) =>
     ws.on('framereceived', (frame) => {
       try {
@@ -18,18 +19,37 @@ function observe(page: Page) {
 async function noOverflow(page: Page) {
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 }
+async function revealedOutcome(page: Page) {
+  await expect(page.getByRole('heading', { name: 'Match outcome.' })).toBeVisible();
+  const boards = page.locator('.boards-stack .board-panel');
+  for (const board of [boards.first(), boards.last()]) {
+    await expect(board.locator('.board-ship')).toHaveCount(5);
+    await expect(board.locator('.cell[data-ship]')).toHaveCount(17);
+    await expect(board.locator('.cell[aria-disabled="false"]')).toHaveCount(0);
+  }
+  await noOverflow(page);
+}
 async function returnToLobby(page: Page) {
   await page.getByRole('button', { name: 'Return to Lobby' }).click();
-  await expect(page.getByText('Ready room.')).toBeVisible();
+  await expect(page.getByText('Ready room.', { exact: true })).toBeVisible();
 }
 async function startMatch(a: Page, b: Page, bName: string) {
+  for (const p of [a, b]) {
+    const toggle = p.locator('.ready-toggle');
+    if ((await toggle.getAttribute('aria-pressed')) === 'false') await toggle.click();
+    await expect(toggle).toHaveAttribute('aria-pressed', 'true');
+  }
   await a
     .locator('.crew-row')
     .filter({ hasText: bName })
     .getByRole('button', { name: 'Challenge' })
     .click();
-  await b.getByRole('button', { name: 'Accept', exact: true }).click();
+  const accept = b.getByRole('button', { name: 'Accept', exact: true });
+  await expect(accept).toBeInViewport({ timeout: 25000 });
+  await expect(b.locator('.invitations [role="timer"]')).toHaveText(/^\d+s$/);
+  await accept.click({ timeout: 25000 });
   await expect(a.getByText('Fleet deployment.')).toBeVisible();
+  await expect(a.getByText(/Deployment time left/)).toBeVisible();
 }
 async function ready(page: Page) {
   await page.getByRole('button', { name: 'Randomize Fleet' }).click();
@@ -45,53 +65,39 @@ async function fire(page: Page, cells: number[], salvo = false) {
   await expect.poll(() => last.get(page)?.match?.revision).toBeGreaterThan(before);
 }
 
-test('private multiplayer lifecycle, secrecy, control transfer, disconnect and responsive placement', async ({
+test('public multiplayer lifecycle, secrecy, control transfer, disconnect and responsive placement', async ({
   browser,
   page,
   context,
 }, info) => {
-  const contexts: BrowserContext[] = [];
   const errors: string[] = [];
   page.on('pageerror', (e) => errors.push(e.message));
-  const adminContext = await browser.newContext({
-    baseURL: process.env.BATTLESHIPS_TEST_URL ?? 'http://127.0.0.1:8788',
-  });
-  contexts.push(adminContext);
-  const admin = await adminContext.newPage();
   const bContext = await browser.newContext({
     baseURL: process.env.BATTLESHIPS_TEST_URL ?? 'http://127.0.0.1:8788',
     viewport: { width: 1280, height: 900 },
+    deviceScaleFactor: 1,
   });
-  contexts.push(bContext);
+
   const b = await bContext.newPage();
   const spectatorContext = await browser.newContext({
     baseURL: process.env.BATTLESHIPS_TEST_URL ?? 'http://127.0.0.1:8788',
   });
-  contexts.push(spectatorContext);
+
   const spectator = await spectatorContext.newPage();
   const suffix = Date.now().toString(36).slice(-6);
   const names = [`Maya-${suffix}`, `Arjun-${suffix}`, `Shore-${suffix}`];
   const ids: string[] = [];
   try {
-    await admin.goto('/admin');
-    await admin.getByLabel('Admin passphrase').fill(ADMIN);
-    await admin.getByRole('button', { name: 'Enter command' }).click();
-    await expect(admin.getByRole('heading', { name: 'Access control.' })).toBeVisible();
     for (const [i, p] of [page, b, spectator].entries()) {
-      observe(p);
-      await p.goto(INVITE);
+      await observe(p);
+      await p.goto('/');
       await p.getByLabel('Your callsign').fill(names[i]);
-      await p.getByRole('button', { name: 'Request Access' }).click();
-      await expect(p.getByText('Waiting for approval', { exact: false })).toBeVisible();
-      await admin
-        .locator('.admin-user')
-        .filter({ hasText: names[i] })
-        .getByRole('button', { name: 'Approve', exact: true })
-        .click();
-      await expect(p.getByText('Ready room.')).toBeVisible();
+      await p.getByRole('button', { name: 'Enter ready room' }).click();
+      await expect(p.getByText('Ready room.', { exact: true })).toBeVisible();
+      await expect.poll(() => last.get(p)?.me.name).toBe(names[i]);
       ids.push(last.get(p)!.me.id);
     }
-    // Returning approved browser remembers identity without typing or another approval.
+    // Returning guest browser remembers identity without typing.
     let failures = 2;
     await page.route('**/api/session', (route) =>
       failures-- > 0
@@ -99,16 +105,16 @@ test('private multiplayer lifecycle, secrecy, control transfer, disconnect and r
         : route.continue(),
     );
     await page.reload();
-    await page.getByRole('button', { name: 'Retry now' }).click();
-    await expect(page.getByText('Ready room.')).toBeVisible();
+    await page.getByRole('button', { name: 'Retry now' }).click({ timeout: 12000 });
+    await expect(page.getByText('Ready room.', { exact: true })).toBeVisible();
     await page.unroute('**/api/session');
-    expect((await context.cookies()).find((c) => c.name === 'tideline_device')?.httpOnly).toBe(
+    expect((await context.cookies()).find((c) => c.name === 'battleships_guest')?.httpOnly).toBe(
       true,
     );
     await noOverflow(page);
     await page.screenshot({ path: info.outputPath('lobby.png'), fullPage: true });
     await startMatch(page, b, names[1]);
-    await expect(spectator.getByText('Ready room.')).toBeVisible();
+    await expect(spectator.getByText('Ready room.', { exact: true })).toBeVisible();
     await spectator.getByRole('button', { name: 'Spectate', exact: true }).click();
     // Real pointer placement: start at fleet tray and drag into the board.
     const ship = page.locator('.tray-ship[data-ship="carrier"]');
@@ -124,6 +130,7 @@ test('private multiplayer lifecycle, secrecy, control transfer, disconnect and r
         type: 'touchStart',
         touchPoints: [{ x: s.x + 30, y: s.y + 20 }],
       });
+      await expect(ship).toHaveClass(/held/);
       await cdp.send('Input.dispatchTouchEvent', {
         type: 'touchMove',
         touchPoints: [{ x: g.x + g.width * 0.05, y: g.y + g.height * 0.05 }],
@@ -166,6 +173,7 @@ test('private multiplayer lifecycle, secrecy, control transfer, disconnect and r
     await ready(b);
     await expect.poll(() => last.get(page)?.match?.phase).toBe('playing');
     await expect.poll(() => last.get(spectator)?.match?.phase).toBe('playing');
+    await expect.poll(() => last.get(b)?.match?.phase).toBe('playing');
     // Inspect wire snapshots rather than just hidden DOM elements.
     for (const p of [page, b])
       expect(
@@ -203,6 +211,8 @@ test('private multiplayer lifecycle, secrecy, control transfer, disconnect and r
     if (info.project.name.includes('phone')) {
       const dock = (await page.locator('.fire-dock').boundingBox())!;
       expect(dock.y + dock.height).toBeLessThanOrEqual(845);
+      await expect(page.locator('.dock-turn')).toBeInViewport();
+      await expect(page.locator('.dock-turn')).toContainText(/turn · \d:\d\d/);
     }
     await page.evaluate(() => scrollTo(0, 0));
     await page.screenshot({ path: info.outputPath('battle.png'), fullPage: true });
@@ -224,44 +234,52 @@ test('private multiplayer lifecycle, secrecy, control transfer, disconnect and r
     }
     // New controlling tab supersedes the old; closing it cannot forfeit.
     const replacement = await context.newPage();
-    observe(replacement);
-    await replacement.goto(INVITE);
+    await observe(replacement);
+    await replacement.goto('/');
     await expect(page.getByText('Command has moved.')).toBeVisible();
     await page.close();
     await expect.poll(() => last.get(replacement)?.match?.phase).toBe('playing');
-    // A lost controlling connection pauses; the same approved browser can resume.
+    // A lost controlling connection pauses; the same guest browser can resume.
     await replacement.close();
     await expect(b.getByText('Match paused — waiting for reconnection.')).toBeVisible();
     expect(last.get(b)!.match!.phase).toBe('playing');
     const resumed = await context.newPage();
-    observe(resumed);
-    await resumed.goto(INVITE);
+    await observe(resumed);
+    await resumed.goto('/');
     await expect
       .poll(() => Object.keys(last.get(resumed)?.match?.disconnected ?? { waiting: 0 }).length)
       .toBe(0);
     await expect(b.getByText('Match paused — waiting for reconnection.')).toBeHidden();
     await resumed.getByRole('button', { name: 'Forfeit Match', exact: true }).click();
     await resumed.getByRole('button', { name: 'Confirm forfeit' }).click();
+    for (const p of [resumed, b, spectator]) {
+      await revealedOutcome(p);
+      expect(last.get(p)?.match?.boards.map((board) => board.fleet?.length)).toEqual([5, 5]);
+    }
     await returnToLobby(b);
+    await revealedOutcome(resumed);
+    await revealedOutcome(spectator);
+    await spectator.screenshot({ path: info.outputPath('spectator-outcome.png'), fullPage: true });
+    await returnToLobby(resumed);
     await resumed.close();
-    await expect(spectator.getByText('Ready room.')).toBeVisible();
+    await expect(spectator.getByText('Ready room.', { exact: true })).toBeVisible();
     const returning = await context.newPage();
-    observe(returning);
-    await returning.goto(INVITE);
-    await expect(returning.getByText('Ready room.')).toBeVisible();
+    await observe(returning);
+    await returning.goto('/');
+    await expect(returning.getByText('Ready room.', { exact: true })).toBeVisible();
     await startMatch(returning, b, names[1]);
     await returning.getByRole('button', { name: 'Randomize Fleet' }).click();
     await returning.reload();
     await expect(returning.locator('.board-ship')).toHaveCount(5);
     await returning.getByRole('button', { name: 'Forfeit Match', exact: true }).click();
     await returning.getByRole('button', { name: 'Confirm forfeit' }).click();
-    await expect(b.getByText('Ready room.')).toBeVisible();
+    await expect(b.getByText('Ready room.', { exact: true })).toBeVisible();
     await returning.close();
-    // Explicit forfeit confirmation and automatic alarm cleanup.
+    // The outcome survives a reload and each captain controls their own return.
     const final = await context.newPage();
-    observe(final);
-    await final.goto(INVITE);
-    await expect(final.getByText('Ready room.')).toBeVisible();
+    await observe(final);
+    await final.goto('/');
+    await expect(final.getByText('Ready room.', { exact: true })).toBeVisible();
     await startMatch(final, b, names[1]);
     await ready(final);
     await ready(b);
@@ -270,24 +288,16 @@ test('private multiplayer lifecycle, secrecy, control transfer, disconnect and r
     expect(last.get(final)!.match!.phase).toBe('playing');
     await final.getByRole('button', { name: 'Confirm forfeit' }).click();
     await expect(b.getByText(`${names[1]} wins at sea.`)).toBeVisible();
-    await expect(b.getByText('Ready room.')).toBeVisible({ timeout: 20_000 });
-    await expect(final.getByText('Ready room.')).toBeVisible();
+    await returnToLobby(final);
+    await b.reload();
+    await revealedOutcome(b);
+    await expect(b.getByText(names[1] + ' wins at sea.')).toBeVisible();
+    await returnToLobby(b);
     await final.close();
     expect(errors).toEqual([]);
   } finally {
     await bContext.close();
     await spectatorContext.close();
-    for (const id of ids)
-      await admin
-        .evaluate(async (id) => {
-          await fetch('/api/admin/decision', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ id, action: 'revoke' }),
-          });
-        }, id)
-        .catch(() => {});
-    await adminContext.close();
   }
 });
 
@@ -296,42 +306,22 @@ test('two independent battles, explicit spectating, presence and local cleanup',
 }, info) => {
   const contexts: BrowserContext[] = [];
   const pages: Page[] = [];
-  const userIds: string[] = [];
+
   const origin = process.env.BATTLESHIPS_TEST_URL ?? 'http://127.0.0.1:8788';
-  const headers = { Origin: origin };
-  const admin = await browser.newContext({ baseURL: origin });
+
   const suffix = Date.now().toString(36).slice(-6);
   const names = Array.from({ length: 6 }, (_, i) => `Crew${i}-${suffix}`);
   try {
-    expect(
-      (await admin.request.post('/api/admin/login', { headers, data: { passphrase: ADMIN } })).ok(),
-    ).toBe(true);
     for (let i = 0; i < names.length; i++) {
       const context = await browser.newContext({ ...info.project.use, baseURL: origin });
       contexts.push(context);
-      expect(
-        (
-          await context.request.post('/api/join', {
-            headers: { ...headers, 'CF-Connecting-IP': `local-${suffix}-${i}` },
-            data: { name: names[i], invite: INVITE.slice(6) },
-          })
-        ).ok(),
-      ).toBe(true);
-      const session = await (await context.request.get('/api/session')).json();
-      userIds.push(session.user.id);
-      expect(
-        (
-          await admin.request.post('/api/admin/decision', {
-            headers,
-            data: { id: session.user.id, action: 'approve' },
-          })
-        ).ok(),
-      ).toBe(true);
       const page = await context.newPage();
-      observe(page);
+      await observe(page);
       pages.push(page);
       await page.goto('/');
-      await expect(page.getByText('Ready room.')).toBeVisible();
+      await page.getByLabel('Your callsign').fill(names[i]);
+      await page.getByRole('button', { name: 'Enter ready room' }).click();
+      await expect(page.getByText('Ready room.', { exact: true })).toBeVisible();
     }
     const [a, b, c, d, s, lobby] = pages;
     await startMatch(a, b, names[1]);
@@ -369,107 +359,147 @@ test('two independent battles, explicit spectating, presence and local cleanup',
     await c.getByRole('button', { name: 'Forfeit Match', exact: true }).click();
     await c.getByRole('button', { name: 'Confirm forfeit' }).click();
     await returnToLobby(d);
-    await expect(s.getByText('Ready room.')).toBeVisible();
+    await revealedOutcome(s);
+    await c.close();
+    await expect(s.getByText('Ready room.', { exact: true })).toBeVisible();
   } finally {
-    for (const id of userIds)
-      await admin.request.post('/api/admin/decision', { headers, data: { id, action: 'revoke' } });
     await Promise.all(contexts.map((context) => context.close()));
-    await admin.close();
   }
 });
 
-test('HTTP authorization, invitation, approval denial and CSRF boundaries', async ({
-  page,
-  request,
-  browser,
-}) => {
+test('public guest entry, leave, CSRF and retired routes', async ({ page, request }, info) => {
+  await observe(page);
   await page.goto('/');
   await expect(page).toHaveTitle('Battleships Online');
   await expect(
     page.getByRole('heading', { name: 'Battleships Online', exact: true }),
   ).toBeVisible();
-  await expect(page.locator('body')).not.toContainText(/tideline|battleships club/i);
-  expect((await request.get('/api/admin/users')).status()).toBe(401);
-  expect(
-    (await request.post('/api/join', { data: { invite: 'bad', name: 'Nobody' } })).status(),
-  ).toBe(403);
-  const invalid = await page.evaluate(async () => {
-    const r = await fetch('/api/join', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ invite: 'bad', name: 'Nobody' }),
-    });
-    return r.status;
-  });
-  expect(invalid).toBe(403);
-  const unauth = await page.evaluate(async () => {
-    const r = await fetch('/api/admin/decision', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: 'fake', action: 'approve' }),
-    });
-    return r.status;
-  });
-  expect(unauth).toBe(401);
+  await expect(page.locator('body')).not.toContainText(
+    /administrator|invite only|approval|how guest play works/i,
+  );
+  await noOverflow(page);
+  await page.screenshot({ path: info.outputPath('home.png'), fullPage: true });
+  for (const path of ['/api/admin/users', '/admin', '/join/old-link'])
+    expect((await request.get(path)).status()).toBe(404);
+  expect((await request.post('/api/join', { data: { name: 'Nobody' } })).status()).toBe(403);
   const response = await request.get('/');
   expect(response.headers()['content-security-policy']).toContain("frame-ancestors 'none'");
   expect(response.headers()['referrer-policy']).toBe('no-referrer');
-  const adminContext = await browser.newContext({
-    baseURL: process.env.BATTLESHIPS_TEST_URL ?? 'http://127.0.0.1:8788',
+  await page.getByRole('button', { name: 'Enter ready room' }).click();
+  await expect(page.locator('.your-status')).toContainText('Captain ');
+  await page.getByRole('button', { name: 'Leave room' }).click();
+  await expect(page.getByLabel('Your callsign')).toBeVisible();
+  expect((await (await page.request.get('/api/session')).json()).user).toBeNull();
+});
+
+test('single player deploys, reacts, finishes and replays without a server session', async ({
+  page,
+}, info) => {
+  const calls: string[] = [];
+  page.on('request', (req) => {
+    if (req.url().includes('/api/')) calls.push(req.url());
   });
-  const admin = await adminContext.newPage();
-  const name = `Denied-${Date.now().toString(36).slice(-6)}`;
-  try {
-    await admin.goto('/admin');
-    await admin.getByLabel('Admin passphrase').fill(ADMIN);
-    await admin.getByRole('button', { name: 'Enter command' }).click();
-    await page.goto(INVITE);
-    await page.getByLabel('Your callsign').fill(name);
-    await page.getByRole('button', { name: 'Request Access' }).click();
-    await expect(page.getByText('Waiting for approval', { exact: false })).toBeVisible();
-    const denial = await page.evaluate(
-      () =>
-        new Promise<number>((resolve) => {
-          const ws = new WebSocket(`ws://${location.host}/api/ws`);
-          ws.onclose = (e) => resolve(e.code);
-          ws.onopen = () => {
-            ws.close();
-            resolve(101);
-          };
+  page.on('websocket', (ws) => calls.push(ws.url()));
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Single Player' }).click();
+  await ready(page);
+  await expect(page.getByText('YOUR TURN', { exact: true })).toBeVisible();
+  await page.locator('.boards-stack .grid').first().locator('[data-cell="0"]').click();
+  await page.getByRole('button', { name: 'Fire', exact: true }).click();
+  await expect(page.getByText('OPPONENT’S TURN', { exact: true })).toBeVisible();
+  await expect(page.getByText('YOUR TURN', { exact: true })).toBeVisible();
+  await expect(page.locator('.event-feed')).toContainText('Mariner ·');
+  await page.reload();
+  await expect(page.locator('.turn-active')).toBeVisible();
+  await expect(page.locator('.shot-mark')).toHaveCount(2);
+  await noOverflow(page);
+  await page.screenshot({ path: info.outputPath('solo.png'), fullPage: true });
+  await page.getByRole('button', { name: 'Forfeit Match' }).click();
+  await page.getByRole('button', { name: 'Confirm forfeit' }).click();
+  await expect(page.getByText('Mariner wins at sea.')).toBeVisible();
+  await revealedOutcome(page);
+  await expect(page.locator('.boards-stack').first()).toContainText('Mariner’s fleet');
+  await page.screenshot({ path: info.outputPath('solo-outcome.png'), fullPage: true });
+  await page.getByRole('button', { name: 'Play again' }).click();
+  await expect(page.getByText('Fleet deployment.')).toBeVisible();
+  await page.getByRole('button', { name: 'Forfeit Match' }).click();
+  await page.getByRole('button', { name: 'Confirm forfeit' }).click();
+  await expect(page.getByLabel('Your callsign')).toBeVisible();
+  expect(calls.map((url) => new URL(url).pathname)).toEqual(['/api/solo', '/api/solo']);
+});
+
+test('small screen entry, tap selection, draft recovery and keyboard focus', async ({
+  page,
+}, info) => {
+  test.skip(!info.project.name.includes('phone'), 'Touch layout');
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.goto('/');
+  await expect(page.getByRole('button', { name: 'Single Player' })).toBeInViewport({ ratio: 1 });
+  await expect(page.getByRole('button', { name: 'Enter ready room' })).toBeInViewport({ ratio: 1 });
+  await page.getByRole('button', { name: 'Single Player' }).tap();
+  await page.locator('[data-cell="0"]').tap();
+  await page.locator('[data-cell="3"]').tap();
+  await page.reload();
+  await expect(page.locator('.cell[data-ship="carrier"]')).toHaveCount(5);
+  await expect(page.locator('[data-cell="0"]')).toHaveAttribute('data-ship', 'carrier');
+  const first = page.locator('.grid').first().locator('[data-cell="0"]');
+  await first.focus();
+  for (let i = 0; i < 9; i++) await page.keyboard.press('ArrowDown');
+  await page.getByRole('button', { name: /Randomize/ }).tap();
+  await expect(page.locator('.board-ship')).toHaveCount(5);
+  await page.getByRole('button', { name: /Lock fleet/ }).tap();
+  await expect(page.locator('.fire-dock')).toBeVisible();
+  await first.focus();
+  for (let i = 1; i < 10; i++) {
+    await page.keyboard.press('ArrowDown');
+    const cell = page
+      .locator('.grid')
+      .first()
+      .locator(`[data-cell="${i * 10}"]`);
+    await expect(cell).toBeFocused();
+    await expect
+      .poll(() =>
+        cell.evaluate((el) => {
+          const rect = el.getBoundingClientRect();
+          return el.contains(
+            document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2),
+          );
         }),
-    );
-    expect(denial).not.toBe(101);
-    await admin
-      .locator('.admin-user')
-      .filter({ hasText: name })
-      .getByRole('button', { name: 'Deny', exact: true })
-      .click();
-    await expect(
-      page.getByText('Your previous access was denied.', { exact: false }),
-    ).toBeVisible();
-    await page.getByLabel('Your callsign').fill(`${name}B`);
-    await page.getByRole('button', { name: 'Request Access' }).click();
-    await admin
-      .locator('.admin-user')
-      .filter({ hasText: `${name}B` })
-      .getByRole('button', { name: 'Approve', exact: true })
-      .click();
-    await expect(page.getByText('Ready room.')).toBeVisible();
-    const id = await page.evaluate(async () => {
-      const r = await fetch('/api/session');
-      return ((await r.json()) as { user: { id: string } }).user.id;
-    });
-    await admin.evaluate(async (id) => {
-      await fetch('/api/admin/decision', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id, action: 'revoke' }),
-      });
-    }, id);
-    await expect(
-      page.getByText('Your previous access was revoked.', { exact: false }),
-    ).toBeVisible();
-  } finally {
-    await adminContext.close();
+      )
+      .toBe(true);
   }
+  await page.setViewportSize({ width: 568, height: 320 });
+  await expect(page.locator('.dock-turn')).toBeInViewport();
+  await noOverflow(page);
+});
+
+test('public report, owner log, readiness and offline solo fallback', async ({ page }) => {
+  await observe(page);
+  await page.goto('/');
+  const report = page.getByRole('button', { name: 'Report Bug/Problem' });
+  await report.click();
+  const field = page.locator('dialog textarea');
+  await expect(field).toHaveAttribute('maxlength', '1000');
+  const text = 'Plain text <b>test</b> ' + Date.now();
+  await field.fill(text);
+  await page.getByRole('button', { name: 'Submit report' }).click();
+  await expect(page.getByText('Thank you. Your report was received.')).toBeVisible();
+  await page.getByRole('button', { name: 'Close', exact: true }).click();
+  await page.goto('/#admin');
+  await page.getByLabel('Admin passphrase').fill(process.env.BATTLESHIPS_TEST_OWNER!);
+  await page.getByRole('button', { name: 'Sign in' }).click();
+  await expect(page.getByText(text, { exact: true })).toBeVisible();
+  await noOverflow(page);
+  await page.getByRole('button', { name: 'Sign out' }).click();
+  await expect(page.getByText(text)).toHaveCount(0);
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Enter ready room' }).click();
+  await expect(page.locator('.ready-toggle')).toHaveAttribute('aria-pressed', 'false');
+  await page.reload();
+  await expect(page.locator('.ready-toggle')).toHaveAttribute('aria-pressed', 'false');
+  await page.evaluate(() => window.dispatchEvent(new Event('offline')));
+  await expect(page.locator('.connection')).toHaveText('Offline');
+  await page.getByRole('button', { name: 'Single Player' }).click();
+  await expect(page.getByText('Fleet deployment.')).toBeVisible();
+  await expect(report).toBeVisible();
 });

@@ -4,16 +4,17 @@
   "main": "../src/server/index.ts",
   "compatibility_date": "2026-10-02",
   "compatibility_flags": ["nodejs_compat"],
+  "ratelimits": [
+    { "name": "ROOM_LIMIT", "namespace_id": "43193", "simple": { "limit": 240, "period": 60 } },
+    { "name": "API_LIMIT", "namespace_id": "43191", "simple": { "limit": 90, "period": 60 } },
+    { "name": "SENSITIVE_LIMIT", "namespace_id": "43192", "simple": { "limit": 5, "period": 60 } },
+  ],
   "assets": {
     "directory": "../dist",
     "binding": "ASSETS",
-    "not_found_handling": "single-page-application",
-    "run_worker_first": true,
+    "not_found_handling": "none",
+    "run_worker_first": ["/api/*"],
   },
   "durable_objects": { "bindings": [{ "name": "ROOM", "class_name": "BattleshipsRoom" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["BattleshipsRoom"] }],
-  "vars": {
-    "INVITE_TOKEN": "local-test-invite-not-for-production-1234",
-    "ADMIN_PASSPHRASE": "local-test-admin-not-for-production",
-  },
 }

@@ -10,10 +10,7 @@ export class BattleshipsRoom extends DurableObject<Env> {
       this.ctx.storage.sql.exec('INSERT INTO room(id,value) VALUES(1,?)', value);
       return Response.json({ ok: true });
     }
-    return Response.json({
-      rows: this.ctx.storage.sql.exec('SELECT id,value FROM room ORDER BY id').toArray(),
-      records: this.ctx.storage.sql.exec('SELECT kind,id,value FROM room_records').toArray(),
-    });
+    return new Response(null, { status: 405 });
   }
 }
 export default {

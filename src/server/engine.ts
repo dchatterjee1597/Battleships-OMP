@@ -12,7 +12,8 @@ import {
   MAX_MATCHES,
   MAX_PLAYERS,
   RECONNECT_MS,
-  type AccessStatus,
+  GUEST_TTL,
+  IDLE_MS,
   type Challenge,
   type Snapshot,
   type Capacity,
@@ -21,13 +22,14 @@ import {
 export type User = {
   id: string;
   name: string;
-  status: AccessStatus;
+  expires?: number;
   credentialHash: string;
   ready: boolean;
   connection: string | null;
-  created: number;
   watching?: string;
   notice?: string;
+  lobbySince?: number;
+  idleWarning?: boolean;
 };
 type Board = { fleet: Fleet | null; shots: Shot[]; turns: number; cooldown: number };
 export type Match = {
@@ -40,55 +42,34 @@ export type Match = {
   events: string[];
   winner?: string;
   reason?: string;
-  resetAt?: number;
+  // Keep the original pairing for the boards even after a captain starts a new game.
+  reviewers?: string[];
+  hidden?: string[];
+  playerNames?: Record<string, string>;
+  idleAt?: number;
   disconnected: Record<string, number>;
 };
 export type RoomState = {
-  schemaVersion: 2;
-  version: number;
+  timed: boolean;
   users: User[];
   challenges: Challenge[];
   matches: Record<string, Match>;
 };
-export const initialState = (): RoomState => ({
-  schemaVersion: 2,
-  version: 0,
+export const initialState = (timed = true): RoomState => ({
+  timed,
   users: [],
   challenges: [],
   matches: {},
 });
-export type LegacyState = Omit<RoomState, 'schemaVersion' | 'matches'> & {
-  match: Omit<Match, 'disconnected'> | null;
-  notice: string;
-};
-/** One-way, idempotent application-state upgrade; DO identity and SQL schema stay intact. */
-export function restoreState(stored: RoomState | LegacyState): RoomState {
-  if ('schemaVersion' in stored) {
-    if (stored.schemaVersion !== 2) throw new Error('Unsupported community schema.');
-    return structuredClone(stored);
-  }
-  if (!('match' in stored) || !Array.isArray(stored.users))
-    throw new Error('Invalid legacy state.');
-  const s = initialState();
-  s.version = stored.version;
-  s.users = structuredClone(stored.users);
-  s.challenges = structuredClone(stored.challenges);
-  if (stored.match)
-    s.matches[stored.match.id] = { ...structuredClone(stored.match), disconnected: {} };
-  for (const u of s.users) u.notice = stored.notice;
-  return s;
-}
 export const playerMatch = (s: RoomState, id: string) =>
-  Object.values(s.matches).find((m) => m.players.includes(id));
+  Object.values(s.matches).find((m) => (m.reviewers ?? m.players).includes(id));
 export const getMatch = (s: RoomState, id: string) =>
   Object.hasOwn(s.matches, id) ? s.matches[id] : undefined;
 export const activeMatches = (s: RoomState) =>
   Object.values(s.matches).filter((m) => m.phase !== 'finished');
 export const reserved = (s: RoomState, id: string) => !!playerMatch(s, id)?.disconnected[id];
 export function capacity(s: RoomState, id?: string): Capacity {
-  const used = s.users.filter(
-    (u) => u.status === 'approved' && (!!u.connection || reserved(s, u.id)),
-  ).length;
+  const used = s.users.filter((u) => !!u.connection || reserved(s, u.id)).length;
   return {
     used,
     limit: MAX_PLAYERS,
@@ -102,37 +83,41 @@ const available = (s: RoomState, u: User) =>
 const clearChallenges = (s: RoomState, ids: string[]) => {
   s.challenges = s.challenges.filter((c) => !ids.includes(c.from) && !ids.includes(c.to));
 };
+export class RuleError extends Error {}
 const requireThat: (condition: unknown, message: string) => asserts condition = (
   condition,
   message,
 ) => {
-  if (!condition) throw new Error(message);
+  if (!condition) throw new RuleError(message);
 };
-export const approved = (s: RoomState, id: string) => {
+export const guest = (s: RoomState, id: string) => {
   const user = s.users.find((u) => u.id === id);
-  requireThat(user?.status === 'approved', 'This device is not approved.');
+  requireThat(user, 'Guest session expired. Join the ready room again.');
   return user;
 };
 export function connect(s: RoomState, id: string, connection: string, now = Date.now()) {
   cleanExpired(s, now);
-  const user = approved(s, id);
-  requireThat(capacity(s, id).canConnect, 'The community is full. Please wait for a place.');
+  const user = guest(s, id);
+  requireThat(capacity(s, id).canConnect, 'The ready room is full. Please wait for a place.');
   const m = playerMatch(s, id);
-  if (!user.connection && !m) user.ready = true;
+  if (!m && !user.watching) user.lobbySince ??= now;
   user.connection = connection;
-  if (m) delete m.disconnected[id];
+  if (m?.hidden?.includes(id)) m.hidden = m.hidden.filter((p) => p !== id);
+  delete user.expires;
+  if (m?.disconnected[id]) {
+    delete m.disconnected[id];
+    if (m.idleAt && !Object.keys(m.disconnected).length)
+      m.idleAt = Math.max(m.idleAt, now + 60_000);
+  }
 }
-export function finish(
-  s: RoomState,
-  m: Match,
-  winner: string | undefined,
-  reason: string,
-  now: number,
-) {
+export function finish(s: RoomState, m: Match, winner: string | undefined, reason: string) {
   m.phase = 'finished';
+  delete m.idleAt;
   m.winner = winner;
   m.reason = reason;
-  m.resetAt = now + 15_000;
+  m.reviewers = [...m.players];
+  m.playerNames = Object.fromEntries(m.players.map((id) => [id, guest(s, id).name]));
+  updateResultViewers(s, m);
   m.disconnected = {};
   m.events.push(
     winner
@@ -148,7 +133,7 @@ export function reset(
   const m = getMatch(s, matchId);
   if (!m) return;
   for (const u of s.users) {
-    if (m.players.includes(u.id)) {
+    if ((m.reviewers ?? m.players).includes(u.id)) {
       u.ready = true;
       u.notice = notice;
     }
@@ -159,38 +144,79 @@ export function reset(
   }
   delete s.matches[matchId];
 }
+// Only captains still connected to this specific result keep its audience here.
+// An absent captain can recover the result until their guest session expires.
+function updateResultViewers(s: RoomState, m: Match) {
+  const reviewers = m.reviewers ?? m.players;
+  if (
+    reviewers.some(
+      (id) => !m.hidden?.includes(id) && s.users.some((u) => u.id === id && u.connection),
+    )
+  )
+    return;
+  for (const user of s.users) if (user.watching === m.id) delete user.watching;
+  if (!reviewers.length) delete s.matches[m.id];
+}
+
+function leaveResult(s: RoomState, m: Match, user: User) {
+  m.reviewers = (m.reviewers ?? m.players).filter((id) => id !== user.id);
+  user.ready = true;
+  user.notice = 'Waters clear. Ready for the next match.';
+  updateResultViewers(s, m);
+}
 export function disconnect(s: RoomState, id: string, connection: string, now: number) {
   const u = s.users.find((u) => u.id === id);
   if (!u || u.connection !== connection) return;
   u.connection = null;
+  u.expires = now + GUEST_TTL;
   clearChallenges(s, [id]);
   delete u.watching;
   const m = playerMatch(s, id);
-  if (m && m.phase !== 'finished') m.disconnected[id] ??= now + RECONNECT_MS;
+  if (m?.phase === 'finished') updateResultViewers(s, m);
+  else if (m) m.disconnected[id] ??= now + RECONNECT_MS;
 }
-export function revoke(s: RoomState, id: string, now: number) {
-  const u = s.users.find((u) => u.id === id);
-  if (!u) return;
-  u.connection = null;
-  delete u.watching;
-  clearChallenges(s, [id]);
-  const m = playerMatch(s, id);
-  if (m?.phase === 'placement')
-    reset(s, m.id, `${u.name}'s access was revoked. Fleet setup cancelled.`);
-  else if (m?.phase === 'playing')
-    finish(
-      s,
-      m,
-      m.players.find((p) => p !== id)!,
-      'opponent access revoked / forfeit',
-      now,
-    );
+const minute = 60000;
+export function lobbyDeadline(u: User) {
+  if (u.lobbySince === undefined) return Infinity;
+  return u.lobbySince + (u.ready ? 20 : u.idleWarning ? 60 : 55) * minute;
+}
+export function syncLobby(s: RoomState, now: number) {
+  const engaged = new Set(Object.values(s.matches).flatMap((m) => m.reviewers ?? m.players));
+  for (const u of s.users) {
+    if (u.watching || engaged.has(u.id)) {
+      if (u.lobbySince !== undefined) delete u.lobbySince;
+      if (u.idleWarning) delete u.idleWarning;
+    } else if (u.connection) u.lobbySince ??= now;
+  }
 }
 export function cleanExpired(s: RoomState, now: number) {
-  s.challenges = s.challenges.filter((c) => c.expires > now);
+  for (const u of s.users) {
+    if (lobbyDeadline(u) > now || u.watching || playerMatch(s, u.id)) continue;
+    const elapsed = now - u.lobbySince!;
+    if (u.ready) {
+      u.ready = false;
+      clearChallenges(s, [u.id]);
+    }
+    if (elapsed >= 60 * minute) {
+      u.connection = null;
+      u.expires = now;
+      clearChallenges(s, [u.id]);
+    } else if (elapsed >= 55 * minute) u.idleWarning = true;
+  }
+  if (s.challenges.some((c) => c.expires <= now))
+    s.challenges = s.challenges.filter((c) => c.expires > now);
   for (const m of Object.values(s.matches)) {
-    if (m.phase === 'finished') {
-      if (m.resetAt && m.resetAt <= now) reset(s, m.id);
+    if (m.phase === 'finished') continue;
+    if (m.idleAt && m.idleAt <= now && !Object.keys(m.disconnected).length) {
+      if (m.phase === 'placement')
+        reset(s, m.id, 'Fleet setup cancelled after five minutes of inactivity.');
+      else
+        finish(
+          s,
+          m,
+          m.players.find((p) => p !== m.turn),
+          'turn timed out',
+        );
       continue;
     }
     if (!Object.values(m.disconnected).some((deadline) => deadline <= now)) continue;
@@ -202,11 +228,28 @@ export function cleanExpired(s: RoomState, now: number) {
         m,
         connected.length === 1 ? connected[0] : undefined,
         connected.length === 1 ? 'opponent disconnected / forfeit' : 'both captains disconnected',
-        now,
       );
     }
   }
+  // Disconnects can expire while the other captain is still reviewing this result.
+  if (s.users.some((u) => u.expires && u.expires <= now)) {
+    s.users = s.users.filter((user) => {
+      if (user.connection || !user.expires || user.expires > now) return true;
+      const match = playerMatch(s, user.id);
+      if (match && match.phase !== 'finished') return true;
+      if (match) leaveResult(s, match, user);
+      return false;
+    });
+  }
 }
+// Plain HTTP on a LAN exposes getRandomValues but can omit randomUUID in solo play.
+function gameId() {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
+    byte.toString(16).padStart(2, '0'),
+  ).join('');
+}
+
 export function applyAction(
   s: RoomState,
   id: string,
@@ -217,9 +260,15 @@ export function applyAction(
   const parsed = actionSchema.safeParse(raw);
   requireThat(parsed.success, 'Malformed action. Please synchronize and try again.');
   const a = parsed.data;
-  const user = approved(s, id);
-  requireThat(user.connection, 'Connect before taking an action.');
   cleanExpired(s, now);
+  const user = guest(s, id);
+  requireThat(user.connection, 'Connect before taking an action.');
+  if (s.timed && !playerMatch(s, id) && !user.watching) {
+    if (a.type !== 'active' || user.idleWarning || now - (user.lobbySince ?? 0) >= 60000)
+      user.lobbySince = now;
+    if (user.idleWarning) delete user.idleWarning;
+  }
+  if (a.type === 'active') return;
   if (a.type === 'leaveSpectating') {
     requireThat(user.watching, 'You are not spectating a match.');
     delete user.watching;
@@ -243,8 +292,8 @@ export function applyAction(
     return;
   }
   if (a.type === 'challenge') {
-    requireThat(activeMatches(s).length < MAX_MATCHES, 'All four match slots are occupied.');
-    const target = approved(s, a.target);
+    requireThat(activeMatches(s).length < MAX_MATCHES, 'All match slots are occupied.');
+    const target = guest(s, a.target);
     requireThat(
       id !== a.target && available(s, user) && available(s, target),
       'Both captains must be connected and ready.',
@@ -253,7 +302,11 @@ export function applyAction(
       !s.challenges.some((c) => c.from === id),
       'You already have an outgoing challenge.',
     );
-    s.challenges.push({ id: crypto.randomUUID(), from: id, to: a.target, expires: now + 60_000 });
+    requireThat(
+      s.challenges.filter((c) => c.to === a.target).length < 3,
+      'That captain already has three challenges. Try another captain.',
+    );
+    s.challenges.push({ id: gameId(), from: id, to: a.target, expires: now + 60_000 });
     return;
   }
   if (a.type === 'cancelChallenge' || a.type === 'respond') {
@@ -269,16 +322,17 @@ export function applyAction(
       s.challenges = s.challenges.filter((c) => c.id !== challenge.id);
       return;
     }
-    const other = approved(s, challenge.from);
-    requireThat(activeMatches(s).length < MAX_MATCHES, 'All four match slots are occupied.');
+    const other = guest(s, challenge.from);
+    requireThat(activeMatches(s).length < MAX_MATCHES, 'All match slots are occupied.');
     requireThat(available(s, user) && available(s, other), 'Both captains must still be ready.');
     const players: [string, string] = [other.id, id];
     const match: Match = {
-      id: crypto.randomUUID(),
+      id: gameId(),
       players,
       phase: 'placement',
       turn: players[random() < 0.5 ? 0 : 1],
       revision: 0,
+      idleAt: s.timed ? now + IDLE_MS : undefined,
       boards: Object.fromEntries(
         players.map((p) => [p, { fleet: null, shots: [], turns: 0, cooldown: 2 }]),
       ),
@@ -294,9 +348,19 @@ export function applyAction(
   const m = getMatch(s, a.match);
   requireThat(m && m.id === a.match, 'This match has ended.');
   requireThat(m.players.includes(id), 'Spectators cannot change a match.');
+  if (a.type === 'viewing') {
+    if (a.visible) {
+      if (m.hidden?.includes(id)) m.hidden = m.hidden.filter((p) => p !== id);
+    } else if (!m.hidden?.includes(id)) {
+      (m.hidden ??= []).push(id);
+      if (m.phase === 'finished') updateResultViewers(s, m);
+    }
+    return;
+  }
   if (a.type === 'lobby') {
     requireThat(m.phase === 'finished', 'The match is still active.');
-    reset(s, m.id);
+    requireThat(playerMatch(s, id)?.id === m.id, 'You already left this result.');
+    leaveResult(s, m, user);
     return;
   }
   if (a.type === 'forfeit') {
@@ -308,7 +372,6 @@ export function applyAction(
         m,
         m.players.find((p) => p !== id)!,
         'opponent forfeited',
-        now,
       );
     return;
   }
@@ -316,8 +379,13 @@ export function applyAction(
   const own = m.boards[id];
   if (a.type === 'fleet') {
     requireThat(m.phase === 'placement' && !own.fleet, 'This fleet is already locked.');
-    validateFleet(a.fleet);
+    try {
+      validateFleet(a.fleet);
+    } catch {
+      throw new RuleError('Place all five vessels inside the board without overlap.');
+    }
     own.fleet = structuredClone(a.fleet);
+    if (s.timed) m.idleAt = now + IDLE_MS;
     m.events.push(`${user.name} locked their fleet.`);
     if (m.players.every((p) => m.boards[p].fleet)) {
       m.phase = 'playing';
@@ -365,54 +433,67 @@ export function applyAction(
       cells(ship).every((c) => target.shots.some((shot) => shot.cell === c)),
     )
   )
-    finish(s, m, id, 'fleet destroyed', now);
-  else m.turn = targetId;
+    finish(s, m, id, 'fleet destroyed');
+  else {
+    m.turn = targetId;
+    if (s.timed) m.idleAt = now + IDLE_MS;
+  }
+}
+
+// Compute public presence and pairings once per broadcast. Match viewers
+// receive just their own roster, so unrelated room activity stays in the lobby.
+export function directory(s: RoomState) {
+  const users: Snapshot['users'] = s.users
+    .filter((u) => u.connection || reserved(s, u.id) || playerMatch(s, u.id)?.phase === 'finished')
+    .map((u) => {
+      const playing = playerMatch(s, u.id);
+      return {
+        id: u.id,
+        name: u.name,
+        ready: available(s, u),
+        connected: !!u.connection,
+        activity: u.watching
+          ? 'spectating'
+          : playing?.disconnected[u.id]
+            ? 'reconnecting'
+            : playing
+              ? playing.phase
+              : u.ready
+                ? 'ready'
+                : 'unready',
+        matchId: playing?.id ?? u.watching,
+      };
+    });
+  const matches: Snapshot['matches'] = activeMatches(s).map((match) => ({
+    id: match.id,
+    players: [...match.players],
+    phase: match.phase,
+    reconnecting: Object.keys(match.disconnected),
+    spectators: s.users.filter((u) => u.connection && u.watching === match.id).length,
+  }));
+  const roomCapacity = capacity(s);
+  return { users, matches, roomCapacity };
 }
 
 /** Whitelist serialization: never spread internal users, matches or boards here. */
-export function snapshot(s: RoomState, id: string): Snapshot {
-  const me = approved(s, id);
+export function snapshot(s: RoomState, id: string, shared = directory(s)): Snapshot {
+  const me = guest(s, id);
   const m = playerMatch(s, id) ?? (me.watching ? getMatch(s, me.watching) : undefined);
   return {
     type: 'snapshot',
-    version: s.version,
     serverNow: Date.now(),
-    me: { id: me.id, name: me.name, status: me.status },
-    users: s.users
-      .filter(
-        (u) =>
-          u.status === 'approved' &&
-          (u.connection || reserved(s, u.id) || m?.players.includes(u.id)),
-      )
-      .map((u) => {
-        const playing = playerMatch(s, u.id);
-        return {
-          id: u.id,
-          name: u.name,
-          ready: available(s, u),
-          connected: !!u.connection,
-          activity: u.watching
-            ? 'spectating'
-            : playing?.disconnected[u.id]
-              ? 'reconnecting'
-              : playing
-                ? playing.phase
-                : u.ready
-                  ? 'ready'
-                  : 'unready',
-          matchId: playing?.id ?? u.watching,
-        };
-      }),
+    me: { id: me.id, name: me.name },
+    users: m
+      ? shared.users.filter((u) => u.matchId === m.id)
+      : shared.users.filter((u) => u.connected || u.activity === 'reconnecting'),
     challenges: s.challenges.filter((c) => c.from === id || c.to === id).map((c) => ({ ...c })),
+    idleWarning: me.idleWarning,
     notice: me.notice ?? '',
-    capacity: capacity(s, id),
-    matches: activeMatches(s).map((match) => ({
-      id: match.id,
-      players: [...match.players],
-      phase: match.phase,
-      reconnecting: Object.keys(match.disconnected),
-      spectators: s.users.filter((u) => u.connection && u.watching === match.id).length,
-    })),
+    capacity: {
+      ...shared.roomCapacity,
+      canConnect: shared.roomCapacity.canConnect || !!me.connection || reserved(s, id),
+    },
+    matches: m ? shared.matches.filter((summary) => summary.id === m.id) : shared.matches,
     match: m
       ? {
           id: m.id,
@@ -423,7 +504,8 @@ export function snapshot(s: RoomState, id: string): Snapshot {
           events: [...m.events],
           winner: m.winner,
           reason: m.reason,
-          resetAt: m.resetAt,
+          playerNames: m.playerNames && { ...m.playerNames },
+          idleAt: m.idleAt,
           disconnected: { ...m.disconnected },
           boards: m.players.map((player) => {
             const b = m.boards[player];
@@ -450,7 +532,9 @@ export function snapshot(s: RoomState, id: string): Snapshot {
               sunk: b.shots.flatMap((shot) => (shot.ship ? [shot.ship as ShipId] : [])),
               turns: b.turns,
               cooldown: b.cooldown,
-              ...(player === id && b.fleet ? { fleet: structuredClone(b.fleet) } : {}),
+              ...((player === id || m.phase === 'finished') && b.fleet
+                ? { fleet: structuredClone(b.fleet) }
+                : {}),
             };
           }),
         }

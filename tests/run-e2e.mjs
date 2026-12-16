@@ -6,7 +6,9 @@ import { unstable_dev } from 'wrangler';
 const state = createTestState();
 let worker;
 try {
+  const passphrase = crypto.randomUUID();
   worker = await unstable_dev('src/server/index.ts', {
+    vars: { ADMIN_PASSPHRASE: passphrase },
     config: 'tests/wrangler.jsonc',
     ip: '127.0.0.1',
     port: 0,
@@ -26,6 +28,7 @@ try {
       windowsHide: true,
       env: {
         ...process.env,
+        BATTLESHIPS_TEST_OWNER: passphrase,
         BATTLESHIPS_TEST_URL: `http://${worker.address}:${worker.port}`,
         BATTLESHIPS_TEST_OUTPUT: `test-results/run-${Date.now()}`,
       },

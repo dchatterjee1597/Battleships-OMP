@@ -1,17 +1,15 @@
-# v1.1 implementation tracker
+# Battleships Online public play
 
-- [x] Preserve community/Worker/DO identity and browser approvals.
-- [x] Extend authoritative state to independently addressed matches and explicit spectators.
-- [x] Enforce four ongoing matches and 25 admitted identities including reconnect reservations.
-- [x] Remove the approved-identity ceiling while retaining bounded pending requests and rate limits.
-- [x] Add persisted 90-second reconnect windows during setup/combat, pause/resume, abandonment and scoped cleanup.
-- [x] Extend public presence, selected-match snapshots, admission responses and isolated broadcasts.
-- [x] Add idempotent legacy state conversion with a retained recovery copy.
-- [x] Compact lobby/admin and bound desktop sidebars; preserve mobile game layouts.
-- [x] Update title/version labels and governing specification.
-- [x] Add rule/isolation/capacity/reconnect/storage tests and actual-runtime coverage.
-- [x] Complete final browser matrix, visual checks, persistence/runtime checks and deployment dry-run.
-- [ ] Human physical-iPhone and visual sanity checks.
-- [ ] Separately authorized deployment (not part of this build).
+- [x] Replace invitations and approval with temporary guests and open matchmaking.
+- [x] Retire approval management. Provide separate read-only owner statistics, reports and diagnostics.
+- [x] Isolate legacy credentials and support guest expiry and explicit leave.
+- [x] Support 64 places and 12 concurrent matches with spectators, reconnects and idle cleanup.
+- [x] Add local Single Player with deterministic deployment, reactive targeting and replay.
+- [x] Limit resource use through static routing, scoped broadcasts, rate limits and a daily write allowance.
+- [x] Cover guest flows, solo outcomes, spectator privacy, persistence, capacity and deadlines with automated tests.
+- [x] Default guests to Not Ready, preserve readiness and expire inactive lobby places.
+- [x] Document the private-room rollback and retirement plan.
+- [ ] Confirm account headroom and physical iPhone behavior at release.
+- [ ] Deploy when authorized, verify the public URL and decide legacy data retirement.
 
-Historical v1 work and design artifacts remain in Git history and design-review. Existing unrelated local files are not part of this change.
+See [release handoff](PROJECT_HANDOFF.md) for operational details.

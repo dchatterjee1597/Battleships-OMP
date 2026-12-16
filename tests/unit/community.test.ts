@@ -8,11 +8,8 @@ import {
   initialState,
   playerMatch,
   reset,
-  restoreState,
-  revoke,
   snapshot,
   type RoomState,
-  type LegacyState,
 } from '../../src/server/engine';
 import { SHIPS } from '../../src/shared/game';
 
@@ -21,11 +18,9 @@ function community(count = 12, online = count) {
   s.users = Array.from({ length: count }, (_, i) => ({
     id: `u${i}`,
     name: `Captain ${i}`,
-    status: 'approved' as const,
     credentialHash: `secret${i}`,
     ready: true,
     connection: i < online ? `c${i}` : null,
-    created: 0,
   }));
   return s;
 }
@@ -41,19 +36,18 @@ function start(s: RoomState, a = 'u0', b = 'u1', playing = true) {
 }
 
 describe('independent community matches', () => {
-  it('permits four matches, blocks a fifth, and releases finished capacity before cleanup', () => {
-    const s = community();
-    applyAction(s, 'u8', { type: 'challenge', target: 'u9' }, 0);
-    const pending = s.challenges[0].id;
-    const matches = Array.from({ length: 4 }, (_, i) => start(s, `u${i * 2}`, `u${i * 2 + 1}`));
-    expect(() =>
-      applyAction(s, 'u9', { type: 'respond', challenge: pending, accept: true }, 3),
-    ).toThrow(/four/);
-    expect(() => applyAction(s, 'u10', { type: 'challenge', target: 'u11' }, 3)).toThrow(/four/);
-    applyAction(s, 'u0', { type: 'forfeit', match: matches[0].id }, 4);
-    applyAction(s, 'u9', { type: 'respond', challenge: pending, accept: true }, 5);
-    expect(Object.keys(s.matches)).toHaveLength(5);
-    expect(snapshot(s, 'u10').matches).toHaveLength(4);
+  it('allows twelve battles, rechecks acceptance and releases a slot before cleanup', () => {
+    const s = community(28);
+    applyAction(s, 'u24', { type: 'challenge', target: 'u25' }, 0);
+    const challenge = s.challenges[0].id;
+    const games = Array.from({ length: 12 }, (_, i) => start(s, 'u' + 2 * i, 'u' + (2 * i + 1)));
+    const accept = () => applyAction(s, 'u25', { type: 'respond', challenge, accept: true }, 5);
+    expect(accept).toThrow(/slots/);
+    expect(() => applyAction(s, 'u26', { type: 'challenge', target: 'u27' }, 3)).toThrow(/slots/);
+    applyAction(s, 'u0', { type: 'forfeit', match: games[0].id }, 4);
+    accept();
+    expect(Object.keys(s.matches)).toHaveLength(13);
+    expect(snapshot(s, 'u26').matches).toHaveLength(12);
   });
   it('prevents shared-player and duplicate acceptance while preserving unrelated challenges', () => {
     const s = community();
@@ -170,62 +164,198 @@ describe('reconnect lifecycle', () => {
       expect(m.disconnected).toEqual({});
     }
   });
-  it('revocation of a disconnected captain and explicit forfeits are immediate', () => {
+  it('explicit forfeits are immediate even while paused', () => {
     const s = community();
-    const a = start(s);
     const b = start(s, 'u2', 'u3');
-    disconnect(s, 'u0', 'c0', 10);
-    revoke(s, 'u0', 11);
-    expect(a).toMatchObject({ phase: 'finished', winner: 'u1' });
     disconnect(s, 'u2', 'c2', 10);
     applyAction(s, 'u3', { type: 'forfeit', match: b.id }, 11);
     expect(b).toMatchObject({ phase: 'finished', winner: 'u2' });
   });
 });
 
-describe('admission and storage compatibility', () => {
-  it('counts unique online users and reservations, allowing takeover and reserved return at 25', () => {
-    const s = community(300, 25);
+describe('guest admission and expiry', () => {
+  it('counts unique online users and reservations, allowing takeover and reserved return at 64', () => {
+    const s = community(300, 64);
     const m = start(s);
-    expect(capacity(s, 'u25')).toEqual({ used: 25, limit: 25, canConnect: false });
-    expect(() => connect(s, 'u25', 'new', 3)).toThrow(/full/);
+    expect(capacity(s, 'u64')).toEqual({ used: 64, limit: 64, canConnect: false });
+    expect(() => connect(s, 'u64', 'new', 3)).toThrow(/full/);
     connect(s, 'u1', 'takeover', 3);
     disconnect(s, 'u0', 'c0', 4);
-    expect(capacity(s, 'u25').canConnect).toBe(false);
+    expect(capacity(s, 'u64').canConnect).toBe(false);
     expect(capacity(s, 'u0').canConnect).toBe(true);
     connect(s, 'u0', 'returned', 5);
-    expect(capacity(s).used).toBe(25);
+    expect(capacity(s).used).toBe(64);
     disconnect(s, 'u0', 'returned', 6);
     cleanExpired(s, 90_006);
     expect(m.phase).toBe('finished');
-    connect(s, 'u25', 'new', 90_007);
-    expect(capacity(s).used).toBe(25);
+    connect(s, 'u64', 'new', 90_007);
+    expect(capacity(s).used).toBe(64);
     expect(s.users).toHaveLength(300);
-    expect(snapshot(s, 'u25').users).toHaveLength(25);
+    expect(snapshot(s, 'u64').users).toHaveLength(64);
   });
-  it('upgrades legacy identity and match state once, preserving secrets and persisted deadlines', () => {
+  it('drops disconnected guests after three minutes and keeps reconnected guests', () => {
+    const s = community(3);
+    disconnect(s, 'u0', 'c0', 0);
+    disconnect(s, 'u1', 'c1', 0);
+    connect(s, 'u1', 'new', 179999);
+    expect(s.users).toHaveLength(3);
+    cleanExpired(s, 180000);
+    expect(s.users.map((u) => u.id)).toEqual(['u1', 'u2']);
+    expect(() => connect(s, 'u0', 'late', 180001)).toThrow(/expired/);
+  });
+  it('bounds incoming challenges per guest', () => {
+    const s = community();
+    for (let i = 1; i <= 3; i++) applyAction(s, 'u' + i, { type: 'challenge', target: 'u0' });
+    expect(() => applyAction(s, 'u4', { type: 'challenge', target: 'u0' })).toThrow(/three/);
+  });
+});
+
+describe('idle multiplayer slots', () => {
+  it('cancels stalled placement, leaves the lobby and other games intact', () => {
+    const s = community();
+    const setup = start(s, 'u0', 'u1', false);
+    const battle = start(s, 'u2', 'u3');
+    applyAction(
+      s,
+      'u2',
+      { type: 'fire', match: battle.id, revision: battle.revision, targets: [33] },
+      250000,
+    );
+    cleanExpired(s, 300001);
+    expect(playerMatch(s, 'u0')).toBeUndefined();
+    expect(s.users[0].notice).toContain('inactivity');
+    expect(battle.phase).toBe('playing');
+    expect(s.users).toHaveLength(12);
+    expect(setup.phase).toBe('placement');
+    cleanExpired(s, 550000);
+    expect(battle).toMatchObject({ phase: 'finished', reason: 'turn timed out', winner: 'u2' });
+  });
+  it('prioritizes reconnect grace and gives a returning player at least one minute', () => {
     const s = community();
     const m = start(s);
-    const { disconnected: _, ...oldMatch } = m;
-    const legacy: LegacyState = {
-      version: 20,
-      users: s.users,
-      challenges: [],
-      match: oldMatch,
-      notice: 'Welcome',
-    };
-    const upgraded = restoreState(legacy);
-    expect(upgraded.schemaVersion).toBe(2);
-    expect(upgraded.users[0].credentialHash).toBe('secret0');
-    expect(playerMatch(upgraded, 'u0')).toEqual(m);
-    expect(restoreState(upgraded)).toEqual(upgraded);
-    disconnect(upgraded, 'u0', 'c0', 100);
-    const restored = restoreState(JSON.parse(JSON.stringify(upgraded)));
-    expect(playerMatch(restored, 'u0')!.disconnected).toEqual({ u0: 90_100 });
-    connect(restored, 'u0', 'restored', 90_099);
-    expect(playerMatch(restored, 'u0')!.phase).toBe('playing');
-    expect(() => restoreState({ ...upgraded, schemaVersion: 99 } as unknown as RoomState)).toThrow(
-      /Unsupported/,
-    );
+    disconnect(s, 'u0', 'c0', 299000);
+    cleanExpired(s, 301000);
+    expect(m.phase).toBe('playing');
+    connect(s, 'u0', 'new', 310000);
+    expect(m.idleAt).toBe(370000);
+    cleanExpired(s, 370000);
+    expect(m.winner).toBe('u1');
+  });
+});
+
+describe('independent match outcomes', () => {
+  function result() {
+    const s = community();
+    const m = start(s);
+    for (const id of ['u2', 'u3']) applyAction(s, id, { type: 'spectate', match: m.id }, 3);
+    applyAction(s, 'u0', { type: 'forfeit', match: m.id }, 4);
+    return { s, m };
+  }
+  it('keeps each result for its captain but dismisses spectators when the last reviewer hides', () => {
+    const { s, m } = result();
+    const hide = { type: 'viewing', match: m.id, visible: false };
+    expect(() => applyAction(s, 'u2', hide, 5)).toThrow(/Spectators/);
+    applyAction(s, 'u0', hide, 6);
+    expect(snapshot(s, 'u2').match?.boards[1].fleet).toEqual(fleet);
+    applyAction(s, 'u1', { type: 'lobby', match: m.id }, 7);
+    expect(snapshot(s, 'u2').match).toBeNull();
+    applyAction(s, 'u0', { ...hide, visible: true }, 8);
+    expect(snapshot(s, 'u0').match?.phase).toBe('finished');
+    expect(snapshot(s, 'u3').match).toBeNull();
+  });
+  it('never reveals a result to spectators if both captains were already away', () => {
+    const s = community();
+    const m = start(s);
+    applyAction(s, 'u2', { type: 'spectate', match: m.id }, 4);
+    for (const p of m.players)
+      applyAction(s, p, { type: 'viewing', match: m.id, visible: false }, 5);
+    expect(m.disconnected).toEqual({});
+    expect(snapshot(s, 'u2').match?.phase).toBe('playing');
+    cleanExpired(s, 300003);
+    expect(snapshot(s, 'u2').match).toBeNull();
+    expect(snapshot(s, 'u0').match?.phase).toBe('finished');
+  });
+  it('keeps both fleets visible until the last captain leaves, even across new games', () => {
+    const { s, m } = result();
+    const leave = { type: 'lobby', match: m.id };
+    applyAction(s, 'u1', leave, 5);
+    const next = start(s, 'u1', 'u4');
+    expect(() => applyAction(s, 'u1', leave, 10)).toThrow(/already/);
+    cleanExpired(s, 60_000);
+    for (const id of ['u0', 'u2', 'u3']) {
+      const view = snapshot(s, id).match!;
+      expect(view.id).toBe(m.id);
+      expect(view.boards.map((b) => b.fleet)).toEqual([fleet, fleet]);
+      expect(view.playerNames?.u1).toBe('Captain 1');
+    }
+    expect(snapshot(s, 'u1').match!.boards[1].fleet).toBeUndefined();
+    applyAction(s, 'u2', { type: 'leaveSpectating' }, 60_001);
+    expect(snapshot(s, 'u2').match).toBeNull();
+    expect(snapshot(s, 'u3').match?.id).toBe(m.id);
+    applyAction(s, 'u0', leave, 60_002);
+    expect(snapshot(s, 'u3').match).toBeNull();
+    expect(s.matches[m.id]).toBeUndefined();
+    expect(playerMatch(s, 'u1')).toBe(next);
+  });
+  it('ends spectating on last disconnect and expires abandoned reviews independently', () => {
+    const { s, m } = result();
+    disconnect(s, 'u0', 'c0', 10);
+    expect(snapshot(s, 'u2').match?.id).toBe(m.id);
+    disconnect(s, 'u1', 'c1', 11);
+    for (const id of ['u2', 'u3']) expect(snapshot(s, id).match).toBeNull();
+    connect(s, 'u1', 'back', 20);
+    cleanExpired(s, 180010);
+    expect(s.users.find((u) => u.id === 'u0')).toBeUndefined();
+    expect(snapshot(s, 'u1').match?.playerNames?.u0).toBe('Captain 0');
+    expect(snapshot(s, 'u2').match).toBeNull();
+    disconnect(s, 'u1', 'back', 180011);
+    cleanExpired(s, 360011);
+    expect(s.matches[m.id]).toBeUndefined();
+  });
+  it('does not reveal an abandoned game with no connected captain', () => {
+    const s = community();
+    const m = start(s);
+    applyAction(s, 'u2', { type: 'spectate', match: m.id }, 3);
+    disconnect(s, 'u0', 'c0', 5);
+    disconnect(s, 'u1', 'c1', 6);
+    cleanExpired(s, 90005);
+    expect(snapshot(s, 'u2').match).toBeNull();
+    cleanExpired(s, 180006);
+    expect(s.matches[m.id]).toBeUndefined();
+  });
+});
+
+describe('lobby inactivity', () => {
+  it('clears readiness at 20, warns at 55 and ejects at 60 without renewing on reconnect', () => {
+    const s = community(2);
+    const min = 60000;
+    connect(s, 'u0', 'here', 0);
+    cleanExpired(s, 20 * min - 1);
+    expect(s.users[0].ready).toBe(true);
+    cleanExpired(s, 20 * min);
+    expect(s.users[0].ready).toBe(false);
+    disconnect(s, 'u0', 'here', 21 * min);
+    connect(s, 'u0', 'again', 22 * min);
+    expect(s.users[0].ready).toBe(false);
+    cleanExpired(s, 55 * min - 1);
+    expect(snapshot(s, 'u0').idleWarning).toBeFalsy();
+    cleanExpired(s, 55 * min);
+    expect(snapshot(s, 'u0').idleWarning).toBe(true);
+    cleanExpired(s, 60 * min - 1);
+    expect(capacity(s).used).toBe(2);
+    cleanExpired(s, 60 * min);
+    expect(capacity(s).used).toBe(1);
+    expect(() => snapshot(s, 'u0')).toThrow(/expired/);
+  });
+  it('renews only the active guest and preserves Not Ready', () => {
+    const s = community(2);
+    connect(s, 'u0', 'here', 0);
+    connect(s, 'u1', 'there', 0);
+    cleanExpired(s, 3300000);
+    applyAction(s, 'u0', { type: 'active' }, 3300100);
+    cleanExpired(s, 3600000);
+    expect(s.users).toHaveLength(1);
+    expect(s.users[0]).toMatchObject({ id: 'u0', ready: false });
+    expect(snapshot(s, 'u0').idleWarning).toBeFalsy();
   });
 });

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Identity, Session } from '../shared/protocol';
-import { api } from './network';
+import { api, DailyLimit } from './network';
 
 export function useSession(enabled: boolean) {
   const [identity, setIdentity] = useState<Identity | null>(null);
@@ -23,9 +23,13 @@ export function useSession(enabled: boolean) {
       setLoaded(true);
       setFailed(false);
       delay.current = 1000;
-      if (user && user.status !== 'approved') retry.current = setTimeout(check, 2500);
-    } catch {
+    } catch (err) {
       if (request.current !== controller) return;
+      if (err instanceof DailyLimit) {
+        setLoaded(true);
+        setIdentity(null);
+        return;
+      }
       setFailed(true);
       retry.current = setTimeout(check, delay.current);
       delay.current = Math.min(delay.current * 2, 30_000);
@@ -36,7 +40,12 @@ export function useSession(enabled: boolean) {
   }, []);
 
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled) {
+      setIdentity(null);
+      setLoaded(false);
+      setFailed(false);
+      return;
+    }
     void refresh();
     window.addEventListener('online', refresh);
     return () => {

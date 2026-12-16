@@ -1,3 +1,0 @@
-# LOCAL DEVELOPMENT ONLY. Prefer npm run setup to generate unique values.
-INVITE_TOKEN=
-ADMIN_PASSPHRASE=

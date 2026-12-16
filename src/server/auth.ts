@@ -16,8 +16,8 @@ export function cookie(request: Request, name: string): string {
       ?.slice(name.length + 1) ?? ''
   );
 }
-export function sessionCookie(request: Request, name: string, value: string, age: number): string {
-  return `${name}=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${age}${new URL(request.url).protocol === 'https:' ? '; Secure' : ''}`;
+export function sessionCookie(request: Request, name: string, value: string, age?: number): string {
+  return `${name}=${value}; Path=/; HttpOnly; SameSite=Strict${age === undefined ? '' : '; Max-Age=' + age}${new URL(request.url).protocol === 'https:' ? '; Secure' : ''}`;
 }
 export function sameOrigin(request: Request): boolean {
   return request.headers.get('Origin') === new URL(request.url).origin;
@@ -42,7 +42,7 @@ export async function body(request: Request): Promise<Record<string, unknown>> {
     const { done, value } = await reader.read();
     if (done) break;
     size += value.length;
-    if (size > 4096) {
+    if (size > (new URL(request.url).pathname === '/api/report' ? 8192 : 4096)) {
       await reader.cancel();
       throw new HttpError(413, 'Request too large.');
     }

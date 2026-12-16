@@ -25,25 +25,23 @@ function room() {
   s.users = ['a', 'b', 'c', 'd'].map((id) => ({
     id,
     name: id.toUpperCase(),
-    status: 'approved',
     credentialHash: `secret-${id}`,
     ready: true,
     connection: `connection-${id}`,
-    created: 1,
   }));
   return s;
 }
 function setup() {
   const s = room();
-  applyAction(s, 'a', { type: 'challenge', target: 'b' }, 100);
+  applyAction(s, 'a', { type: 'challenge', target: 'b' }, Date.now());
   applyAction(
     s,
     'b',
     { type: 'respond', challenge: s.challenges[0].id, accept: true },
-    100,
+    Date.now(),
     () => 0,
   );
-  applyAction(s, 'c', { type: 'spectate', match: playerMatch(s, 'a')!.id }, 100);
+  applyAction(s, 'c', { type: 'spectate', match: playerMatch(s, 'a')!.id }, Date.now());
   return s;
 }
 function playing() {
@@ -62,7 +60,7 @@ function fire(s: RoomState, id: string, targets: number[]) {
       revision: playerMatch(s, 'a')!.revision,
       targets,
     },
-    1000,
+    Date.now(),
   );
 }
 function round(s: RoomState, a: number[], b: number[]) {
@@ -238,10 +236,8 @@ describe('lobby authority and races', () => {
   });
   it('rejects unauthorized, disconnected, unready and self challenges', () => {
     const s = room();
-    s.users[0].status = 'pending';
-    expect(() => applyAction(s, 'a', { type: 'ready', ready: true })).toThrow(/approved/);
-    expect(() => snapshot(s, 'a')).toThrow();
-    s.users[0].status = 'approved';
+    expect(() => applyAction(s, 'unknown', { type: 'ready', ready: true })).toThrow(/expired/);
+    expect(() => snapshot(s, 'unknown')).toThrow();
     s.users[0].connection = null;
     expect(() => applyAction(s, 'a', { type: 'ready', ready: true })).toThrow(/Connect/);
     s.users[0].connection = 'x';
@@ -251,10 +247,11 @@ describe('lobby authority and races', () => {
   });
   it('expires, declines and cancels challenges, and not-ready clears them', () => {
     const s = room();
-    applyAction(s, 'a', { type: 'challenge', target: 'b' }, 0);
+    const base = Date.now() - 60001;
+    applyAction(s, 'a', { type: 'challenge', target: 'b' }, base);
     const id = s.challenges[0].id;
     expect(() =>
-      applyAction(s, 'b', { type: 'respond', challenge: id, accept: true }, 60001),
+      applyAction(s, 'b', { type: 'respond', challenge: id, accept: true }, base + 60001),
     ).toThrow(/expired/);
     applyAction(s, 'a', { type: 'challenge', target: 'b' });
     applyAction(s, 'b', { type: 'respond', challenge: s.challenges[0].id, accept: false });
@@ -293,7 +290,9 @@ describe('privacy and lifecycle', () => {
             expect(result.sunkCells).toBeUndefined();
             expect(result.ship).toBeUndefined();
           }
-          expect(publicBoard.fleet).toBeUndefined();
+          if (playerMatch(s, 'a')!.phase === 'finished')
+            expect(publicBoard.fleet).toEqual(targetFleet);
+          else expect(publicBoard.fleet).toBeUndefined();
           expect(playerMatch(s, 'a')!.boards.b.shots.at(-1)).not.toHaveProperty('sunkCells');
           if (playerMatch(s, 'a')!.phase === 'playing') fire(s, 'b', [returnCell--]);
         }
@@ -301,7 +300,7 @@ describe('privacy and lifecycle', () => {
       expect(snapshot(s, 'c').match!.boards[1].sunk).toHaveLength(5);
     });
 
-  it('only the owner receives own coordinates, never credentials or connection ids', () => {
+  it('keeps live fleets private and reveals both to captains and current spectators at the finish', () => {
     const s = playing();
     for (const id of ['a', 'b', 'c']) {
       const view = snapshot(s, id);
@@ -327,8 +326,15 @@ describe('privacy and lifecycle', () => {
     // The public rendering metadata never enters persisted match history.
     expect(playerMatch(s, 'a')!.boards.b.shots.at(-1)).not.toHaveProperty('sunkCells');
     applyAction(s, 'b', { type: 'forfeit', match: playerMatch(s, 'a')!.id });
-    expect(snapshot(s, 'c').match!.boards.every((b) => !b.fleet)).toBe(true);
-    expect(snapshot(s, 'a').match!.boards[1].fleet).toBeUndefined();
+    for (const viewer of ['a', 'b', 'c']) {
+      const result = snapshot(s, viewer);
+      expect(result.match!.boards.map((b) => b.fleet)).toEqual([fleet(), fleet()]);
+      expect(JSON.stringify(result)).not.toMatch(/credentialHash|secret-|connection-/);
+    }
+    expect(snapshot(s, 'd').match).toBeNull();
+    expect(() => applyAction(s, 'd', { type: 'spectate', match: playerMatch(s, 'a')!.id })).toThrow(
+      /ended/,
+    );
   });
   it('forfeits after 90 seconds; spectator drop has no effect', () => {
     const s = playing();
@@ -342,7 +348,7 @@ describe('privacy and lifecycle', () => {
     connect(s, 'a', 'new', 90_501);
     expect(playerMatch(s, 'a')!.phase).toBe('finished');
     cleanExpired(s, 105_500);
-    expect(playerMatch(s, 'a')).toBeUndefined();
+    expect(playerMatch(s, 'a')!.phase).toBe('finished');
   });
   it('cancels setup after the reconnect deadline', () => {
     const s = setup();
@@ -362,11 +368,17 @@ describe('privacy and lifecycle', () => {
     cleanExpired(s, 90_000);
     expect(playerMatch(s, 'a')!.winner).toBe('b');
   });
-  it('resets all match state and allows a fresh match without admin', () => {
+  it('resets all match state and allows a fresh match', () => {
     const s = playing();
     applyAction(s, 'a', { type: 'forfeit', match: playerMatch(s, 'a')!.id });
-    applyAction(s, 'b', { type: 'lobby', match: playerMatch(s, 'a')!.id });
+    const match = playerMatch(s, 'a')!.id;
+    applyAction(s, 'b', { type: 'lobby', match });
+    expect(playerMatch(s, 'b')).toBeUndefined();
+    expect(playerMatch(s, 'a')!.phase).toBe('finished');
+    applyAction(s, 'a', { type: 'lobby', match });
     expect(playerMatch(s, 'a')).toBeUndefined();
+    expect(s.matches[match]).toBeUndefined();
+    expect(snapshot(s, 'c').match).toBeNull();
     expect(s.users.every((u) => u.ready)).toBe(true);
     applyAction(s, 'a', { type: 'challenge', target: 'b' });
     applyAction(s, 'b', { type: 'respond', challenge: s.challenges[0].id, accept: true });

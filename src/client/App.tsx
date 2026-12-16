@@ -1,39 +1,121 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useState, useRef, type FormEvent } from 'react';
+import { Report } from './Support';
 import { useSession } from './useSession';
 import { api, useRoom } from './network';
-import { Admin } from './Admin';
+import { SOLO_SAVE } from './solo';
+import { SinglePlayer } from './SinglePlayer';
+import { MAX_PLAYERS } from '../shared/protocol';
 import { Lobby } from './Lobby';
 import { Match } from './Match';
 import { ShipArt } from './ShipArt';
 import { CommandMark } from './CommandMark';
 export function App() {
-  const admin = location.pathname === '/admin';
-  const invite = location.pathname.startsWith('/join/')
-    ? decodeURIComponent(location.pathname.slice(6))
-    : '';
-  const { identity, loaded, failed, refresh } = useSession(!admin);
+  useEffect(() => {
+    const viewport = window.visualViewport;
+    if (!viewport) return;
+    function resize() {
+      document.documentElement.toggleAttribute('data-zoomed', (viewport?.scale ?? 1) > 1.05);
+    }
+    resize();
+    viewport.addEventListener('resize', resize);
+    return () => viewport.removeEventListener('resize', resize);
+  }, []);
+  const [mode, setMode] = useState<'home' | 'online' | 'solo'>(() => {
+    try {
+      if (sessionStorage.getItem(SOLO_SAVE)) return 'solo';
+    } catch {
+      /* Storage is optional. */
+    }
+    try {
+      return localStorage.getItem('battleships-resume') ? 'online' : 'home';
+    } catch {
+      return history.state?.resumeRoom ? 'online' : 'home';
+    }
+  });
+  const joined = useRef(false);
+  const online = mode === 'online';
+  const { identity, loaded, failed, refresh } = useSession(online);
+  function switchMode(next: typeof mode) {
+    try {
+      if (next === 'online') localStorage.setItem('battleships-resume', '1');
+      else localStorage.removeItem('battleships-resume');
+    } catch {
+      // With cookies enabled but local storage blocked, retain this tab's intent.
+      try {
+        history.replaceState({ ...history.state, resumeRoom: next === 'online' }, '');
+      } catch {
+        /* In-memory play remains available. */
+      }
+    }
+    setError('');
+    setMode(next);
+    window.scrollTo(0, 0);
+  }
+  useEffect(() => {
+    if (identity) joined.current = false;
+    if (online && loaded && !identity) {
+      switchMode('home');
+      if (joined.current)
+        setError(
+          'Could not resume your guest session. Allow cookies for multiplayer and try again.',
+        );
+      joined.current = false;
+    }
+  }, [online, loaded, identity]);
   const [error, setError] = useState('');
   const [name, setName] = useState('');
   const [joining, setJoining] = useState(false);
-  const room = useRoom(admin ? null : identity, refresh);
+  const room = useRoom(online ? identity : null, refresh);
+  function solo(callsign: string) {
+    try {
+      sessionStorage.setItem('solo-callsign', callsign);
+    } catch {
+      /* Optional */
+    }
+    void api('/solo', { name: callsign }).catch(() => {});
+    switchMode('solo');
+  }
+  async function leave(next: 'home' | 'solo') {
+    if (room.status !== 'online') {
+      if (next === 'solo') solo(identity?.name ?? '');
+      else switchMode('home');
+      return;
+    }
+    setJoining(true);
+    try {
+      await api('/leave', { id: identity?.id });
+      setName('');
+      if (next === 'solo') solo(identity?.name ?? '');
+      else switchMode(next);
+    } catch (err) {
+      if (next === 'solo') solo(identity?.name ?? '');
+      else room.setError((err as Error).message);
+    } finally {
+      setJoining(false);
+    }
+  }
   useEffect(() => {
-    if (!room.state) return;
-    const prefix = `battleships-fleet:${room.state.me.id}:`;
-    const keep = room.state.match?.phase === 'placement' ? `${prefix}${room.state.match.id}` : '';
+    if (online && !room.state) return;
+    const prefix = 'battleships-fleet:';
+    const keep =
+      room.state?.match?.phase === 'placement'
+        ? `${prefix}${room.state.me.id}:${room.state.match.id}`
+        : '';
     try {
       for (const key of Object.keys(sessionStorage))
         if (key.startsWith(prefix) && key !== keep) sessionStorage.removeItem(key);
     } catch {
       /* Optional local drafts. */
     }
-  }, [room.state?.match?.id, room.state?.match?.phase, room.state?.me.id]);
+  }, [room.state?.match?.id, room.state?.match?.phase, room.state?.me.id, online]);
   async function join(e: FormEvent) {
     e.preventDefault();
     setJoining(true);
     setError('');
     try {
-      await api('/join', { name, invite });
-      refresh();
+      await api('/join', { name: name.trim() });
+      joined.current = true;
+      switchMode('online');
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -47,7 +129,7 @@ export function App() {
           className="brand"
           href="/"
           onClick={(e) => {
-            if (room.state?.match) e.preventDefault();
+            if (mode === 'solo' || room.state?.match) e.preventDefault();
           }}
         >
           <span className="brand-mark">
@@ -58,8 +140,8 @@ export function App() {
           </span>
         </a>
         <div className="topbar-right">
-          <span className="private-label">PRIVATE MULTIPLAYER</span>
-          {identity?.status === 'approved' && !admin ? (
+          <Report />
+          {online && identity ? (
             <span className={`connection ${room.status === 'online' ? 'live' : ''}`}>
               <i />
               {room.status === 'online'
@@ -68,30 +150,38 @@ export function App() {
                   ? 'Other tab active'
                   : room.status === 'full'
                     ? 'Community full'
-                    : 'Connecting'}
+                    : room.status === 'offline'
+                      ? 'Offline'
+                      : 'Connecting'}
             </span>
           ) : (
-            <span className="badge">INVITE ONLY</span>
+            <span className="badge">{mode === 'solo' ? 'SINGLE PLAYER' : 'OPEN PLAY'}</span>
           )}
         </div>
       </header>
-      {admin ? (
-        <Admin />
-      ) : !loaded ? (
+      {mode === 'solo' ? (
+        <SinglePlayer exit={() => switchMode('home')} />
+      ) : online && !loaded ? (
         <main className="auth-layout">
           <div className="panel auth-card">
             <h1 role="status">{failed ? 'Checking your connection…' : 'Preparing command…'}</h1>
             {failed && (
               <>
-                <p>We couldn’t check this browser’s access. We’ll try again automatically.</p>
+                <button className="secondary" onClick={() => solo(name)}>
+                  Single Player
+                </button>
+                <p>We couldn’t reconnect to the ready room. We’ll try again automatically.</p>
                 <button className="primary" onClick={() => void refresh()}>
                   Retry now
+                </button>
+                <button className="secondary" onClick={() => switchMode('home')}>
+                  Back to home
                 </button>
               </>
             )}
           </div>
         </main>
-      ) : identity?.status === 'approved' ? (
+      ) : online && identity ? (
         <>
           {room.status === 'superseded' ? (
             <main className="auth-layout">
@@ -106,12 +196,15 @@ export function App() {
           ) : room.status === 'full' ? (
             <main className="auth-layout">
               <div className="panel auth-card">
-                <span className="eyebrow">25 PLAYER PLACES</span>
-                <h1>The community is full.</h1>
+                <span className="eyebrow">{MAX_PLAYERS} PLACES</span>
+                <h1>The ready room is full.</h1>
                 <p>
-                  Your approval is remembered. All places are occupied, including reservations for
-                  reconnecting captains. This page checks for a place every ten seconds.
+                  We’ll check for space every 30 seconds. You can also play against the computer
+                  now.
                 </p>
+                <button className="primary" onClick={() => solo(identity.name)}>
+                  Single Player
+                </button>
               </div>
             </main>
           ) : (
@@ -119,7 +212,12 @@ export function App() {
               {room.status !== 'online' && (
                 <div className="connection-banner" role="status">
                   Reconnecting to command. Your match pauses for up to 90 seconds after the server
-                  detects a disconnect.
+                  detects a disconnect.{' '}
+                  {(!room.state || room.state.match) && (
+                    <button className="secondary" onClick={() => solo(identity.name)}>
+                      Single Player
+                    </button>
+                  )}
                 </div>
               )}
               {room.error && (
@@ -130,19 +228,28 @@ export function App() {
                   </button>
                 </div>
               )}
-              {room.state ? (
+              {room.checkingReview ? (
+                <main className="auth-layout">
+                  <div className="panel auth-card">
+                    <h1 role="status">Checking match outcome…</h1>
+                  </div>
+                </main>
+              ) : room.state ? (
                 room.state.match ? (
                   <Match
                     key={room.state.match.id}
+                    reconnecting={room.status !== 'online'}
                     state={room.state}
                     send={room.send}
-                    busy={room.busy || room.status !== 'online'}
+                    busy={joining || room.busy || room.status !== 'online'}
                   />
                 ) : (
                   <Lobby
+                    leave={leave}
+                    leaving={joining}
                     state={room.state}
                     send={room.send}
-                    busy={room.busy || room.status !== 'online'}
+                    busy={joining || room.busy || room.status !== 'online'}
                   />
                 )
               ) : (
@@ -150,6 +257,11 @@ export function App() {
                   <div className="panel auth-card">
                     <span className="eyebrow">CONNECTING</span>
                     <h1>Assembling the ready room…</h1>
+                    {room.status === 'offline' && (
+                      <button className="secondary" onClick={() => switchMode('home')}>
+                        Back to home
+                      </button>
+                    )}
                   </div>
                 </main>
               )}
@@ -159,7 +271,7 @@ export function App() {
       ) : (
         <main className="auth-layout">
           <section className="welcome-copy">
-            <span className="eyebrow">PRIVATE MULTIPLAYER NAVAL STRATEGY</span>
+            <span className="eyebrow">MULTIPLAYER & SINGLE PLAYER</span>
             <h1 className="landing-brand">Battleships Online</h1>
             <h2 className="landing-tagline">
               Two fleets.
@@ -184,71 +296,44 @@ export function App() {
             </div>
           </section>
           <section className="panel auth-card">
-            {identity?.status === 'pending' ? (
-              <>
-                <div className="waiting-icon">◎</div>
-                <span className="eyebrow">REQUEST RECEIVED</span>
-                <h2>
-                  Awaiting clearance,
-                  <br />
-                  {identity.name}.
-                </h2>
-                <p className="muted">
-                  Your administrator must approve this device. Keep this page open — the ready room
-                  opens automatically when access is granted.
-                </p>
-                <div className="notice mint">● Waiting for approval</div>
-                <small className="muted">You only need approval once on this browser.</small>
-              </>
-            ) : (
-              <>
-                <span className="eyebrow">
-                  {invite ? 'PLAYER CLEARANCE' : 'INVITATION REQUIRED'}
-                </span>
-                <h2>{invite ? 'Take command.' : 'Prepare for battle.'}</h2>
-                <p className="muted">
-                  {invite
-                    ? 'Choose a callsign. Your administrator will approve this browser before your first match.'
-                    : 'Private multiplayer naval strategy. Ask your administrator for an invitation link to enter the ready room.'}
-                </p>
-                {identity && (
-                  <p className="notice">
-                    Your previous access was {identity.status}.{' '}
-                    {invite
-                      ? 'You may request approval again.'
-                      : 'Use the invitation link to request access again.'}
-                  </p>
-                )}
-                {invite && (
-                  <form onSubmit={join}>
-                    <label htmlFor="callsign">Your callsign</label>
-                    <input
-                      id="callsign"
-                      autoComplete="nickname"
-                      minLength={2}
-                      maxLength={20}
-                      required
-                      value={name}
-                      onChange={(e) => setName(e.target.value)}
-                      placeholder="e.g. Maya"
-                    />
-                    <small className="muted">2–20 characters. Your name in the ready room.</small>
-                    <button className="primary full" disabled={joining}>
-                      {joining ? 'Requesting…' : 'Request Access →'}
-                    </button>
-                  </form>
-                )}
-                {error && (
-                  <p className="error" role="alert">
-                    {error}
-                  </p>
-                )}
-                <div className="auth-footer">Private by invitation. Remembered on this device.</div>
-                <a href="/admin" className="admin-link">
-                  Administrator access ↗
-                </a>
-              </>
+            <span className="eyebrow">MULTIPLAYER</span>
+            <h2>Take command.</h2>
+            <p className="muted">Challenge another captain or watch a live battle.</p>
+            <form onSubmit={join}>
+              <label htmlFor="callsign">
+                Your callsign <span className="muted">(optional)</span>
+              </label>
+              <input
+                id="callsign"
+                autoComplete="off"
+                minLength={2}
+                maxLength={20}
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder="Blank for a random name"
+              />
+              <small className="muted">Public to everyone in the room. Use a nickname.</small>
+              <button className="primary full" disabled={joining}>
+                {joining ? 'Joining…' : 'Enter ready room →'}
+              </button>
+            </form>
+            {error && (
+              <p className="error" role="alert">
+                {error}
+              </p>
             )}
+            <div className="solo-choice">
+              <button
+                className="secondary full"
+                disabled={joining}
+                onClick={() => solo(name.trim())}
+              >
+                Single Player
+              </button>
+              <small className="muted">
+                Play against Mariner, the computer captain. No waiting.
+              </small>
+            </div>
           </section>
         </main>
       )}

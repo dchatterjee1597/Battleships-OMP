@@ -1,4 +1,5 @@
 import {
+  memo,
   useId,
   useState,
   type CSSProperties,
@@ -12,6 +13,7 @@ type Props = {
   title: string;
   subtitle?: string;
   fleet?: Fleet;
+  fleetLabel?: string;
   shots?: Shot[];
   targets?: number[];
   interactive?: boolean;
@@ -22,10 +24,11 @@ type Props = {
   boardRef?: React.RefObject<HTMLDivElement | null>;
   placement?: boolean;
 };
-export function Board({
+export const Board = memo(function Board({
   title,
   subtitle,
   fleet = [],
+  fleetLabel = 'Your fleet',
   shots = [],
   targets = [],
   interactive = false,
@@ -67,10 +70,11 @@ export function Board({
         return;
     }
     event.preventDefault();
-    event.currentTarget
+    const active = event.currentTarget
       .closest('[role="grid"]')
-      ?.querySelector<HTMLButtonElement>(`[data-cell="${next}"]`)
-      ?.focus();
+      ?.querySelector<HTMLButtonElement>(`[data-cell="${next}"]`);
+    active?.focus({ preventScroll: true });
+    active?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }
   return (
     <section className="board-panel" aria-label={title}>
@@ -129,7 +133,7 @@ export function Board({
                         <span className="target-marker">{selected + 1}</span>
                       ) : shot ? (
                         <span className="shot-mark" aria-hidden="true">
-                          {shot.result === 'MISS' ? '•' : '×'}
+                          {shot.result === 'MISS' ? null : '×'}
                         </span>
                       ) : null}
                     </button>
@@ -179,10 +183,10 @@ export function Board({
         </span>
         {fleet.length > 0 && (
           <span>
-            <i className="legend-dot fleet-dot" /> Your fleet
+            <i className="legend-dot fleet-dot" /> {fleetLabel}
           </span>
         )}
       </div>
     </section>
   );
-}
+});

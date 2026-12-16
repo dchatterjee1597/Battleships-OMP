@@ -1,7 +1,6 @@
 // Captures actual UI via an isolated test Worker; --sunk checks public sunk-piece rendering.
 import { chromium, expect } from '@playwright/test';
 import { unstable_dev } from 'wrangler';
-import WebSocket from 'ws';
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -23,13 +22,10 @@ const output = path.join(
 const runtime = path.join(root, 'design-review/.runtime', String(Date.now()));
 const desktop = { width: 1440, height: 1000 };
 const mobile = { width: 390, height: 844 };
-const invite = '/join/local-test-invite-not-for-production-1234';
-const adminPassphrase = 'local-test-admin-not-for-production';
 const snapshots = new WeakMap();
 const errors = [];
 let browser;
 let worker;
-const admissionSockets = [];
 
 async function observe(page) {
   page.on('pageerror', (error) => errors.push(error.message));
@@ -115,9 +111,6 @@ try {
     await observe(page);
     return page;
   };
-  const admin = await newPage();
-  await admin.goto('/admin');
-  await expect(admin).toHaveTitle('Battleships Online');
   if (final) {
     await mkdir(path.join(output, 'qa'), { recursive: true });
     const publicPage = await newPage();
@@ -128,55 +121,21 @@ try {
     await capture(publicPage, 'qa/desktop-landing', desktop);
     await capture(publicPage, 'qa/mobile-landing', mobile);
     await publicPage.close();
-    await capture(admin, 'qa/desktop-admin-login', desktop);
-    await capture(admin, 'qa/mobile-admin-login', mobile);
-    await admin.setViewportSize(desktop);
   }
-  await admin.getByLabel('Admin passphrase').fill(adminPassphrase);
-  await admin.getByRole('button', { name: 'Enter command' }).click();
-  await expect(admin.getByRole('heading', { name: 'Access control.' })).toBeVisible();
   const users = [];
-  const roster = [
-    ['Maya', 'approved'],
-    ['Arjun', 'approved'],
-    ['Shore', 'approved'],
-    ['Leena', 'approved'],
-    ['Nikhil', 'pending'],
-    ['Sana', 'pending'],
-    ['Guest', 'denied'],
-    ['Old device', 'revoked'],
-  ];
-  for (const [name, status] of sunkReview ? roster.slice(0, 4) : roster) {
+  for (const name of ['Maya', 'Arjun', 'Shore', 'Leena']) {
     const page = await newPage();
-    await page.goto(invite);
+    await page.goto('/');
     await page.getByLabel('Your callsign').fill(name);
-    await page.getByRole('button', { name: 'Request Access' }).click();
-    await expect(page.getByText('Waiting for approval', { exact: false })).toBeVisible();
-    if (final && name === 'Maya') {
-      await capture(page, 'qa/desktop-waiting', desktop);
-      await capture(page, 'qa/mobile-waiting', mobile);
-      await page.setViewportSize(desktop);
-    }
-    const row = admin.locator('.admin-user').filter({ hasText: name });
-    await expect(row).toBeVisible();
-    if (status === 'approved' || status === 'revoked') {
-      await row.getByRole('button', { name: 'Approve', exact: true }).click();
-      await expect(page.getByText('Ready room.')).toBeVisible();
-      if (status === 'revoked') {
-        admin.once('dialog', (dialog) => dialog.accept());
-        await row.getByRole('button', { name: 'Revoke', exact: true }).click();
-      }
-    } else if (status === 'denied') {
-      await row.getByRole('button', { name: 'Deny', exact: true }).click();
-    }
-    users.push({ name, status, page });
+    await page.getByRole('button', { name: 'Enter ready room' }).click();
+    await expect(page.getByText('Ready room.', { exact: true })).toBeVisible();
+    await page.locator('.ready-toggle').click();
+    users.push({ name, page });
   }
   const [a, b, spectator, shoreBreak] = users.slice(0, 4).map((user) => user.page);
   await shoreBreak.getByRole('button', { name: 'Ready', exact: true }).click();
   await expect(shoreBreak.getByText('Not ready for a match')).toBeVisible();
   if (!sunkReview) {
-    await capture(admin, 'desktop-admin', desktop);
-    await capture(admin, 'mobile-admin', mobile);
     await capture(a, 'desktop-lobby', desktop);
     await capture(a, 'mobile-lobby', mobile);
   }
@@ -333,51 +292,6 @@ try {
     await capture(first, 'qa/mobile-defeat', mobile, true);
     await capture(second, 'qa/mobile-victory', mobile, true);
   }
-  if (v11) {
-    // Fill real admission slots without launching 21 additional rendered game pages.
-    let waiting;
-    for (let i = 0; i < 22; i++) {
-      const context = await browser.newContext({ baseURL });
-      const headers = { Origin: baseURL, 'CF-Connecting-IP': `capture-${i}` };
-      expect(
-        (
-          await context.request.post('/api/join', {
-            headers,
-            data: { name: `Reserve ${i + 1}`, invite: invite.slice(6) },
-          })
-        ).ok(),
-      ).toBe(true);
-      const session = await (await context.request.get('/api/session')).json();
-      expect(
-        (
-          await admin.request.post('/api/admin/decision', {
-            headers,
-            data: { id: session.user.id, action: 'approve' },
-          })
-        ).ok(),
-      ).toBe(true);
-      if (i === 21) {
-        waiting = await context.newPage();
-        await observe(waiting);
-        await waiting.goto('/');
-      } else {
-        const cookie = (await context.cookies()).map((c) => `${c.name}=${c.value}`).join('; ');
-        const ws = new WebSocket(baseURL.replace('http:', 'ws:') + '/api/ws', {
-          headers: { Origin: baseURL, Cookie: cookie },
-        });
-        admissionSockets.push(ws);
-        await new Promise((resolve, reject) => {
-          ws.once('open', resolve);
-          ws.once('error', reject);
-        });
-      }
-    }
-    await expect(waiting.getByRole('heading', { name: 'The community is full.' })).toBeVisible();
-    await capture(waiting, 'qa/desktop-community-full', desktop);
-    await capture(waiting, 'qa/mobile-community-full', mobile);
-    admissionSockets[0].close();
-    await expect(waiting.getByText('Ready room.')).toBeVisible({ timeout: 15_000 });
-  }
   expect(errors).toEqual([]);
   await writeFile(
     sunkReview
@@ -392,8 +306,7 @@ try {
         desktop,
         mobile,
         fullPage: true,
-        approved: ['Maya', 'Arjun', 'Shore', 'Leena'],
-        pending: sunkReview ? [] : ['Nikhil', 'Sana'],
+        guests: ['Maya', 'Arjun', 'Shore', 'Leena'],
         activeCaptain: snapshots.get(first).me.name,
         matchShots: sunkReview ? 14 : 12,
         ...(sunkReview
@@ -405,7 +318,7 @@ try {
         selectedTargets: ['C1', 'D1', 'E1'],
         spectators: ['Shore', 'Leena'],
         privacyVerified: true,
-        ...(v11 ? { reconnectPreserved: true, fullCommunityRetryVerified: true } : {}),
+        ...(v11 ? { reconnectPreserved: true } : {}),
         pageErrors: errors,
       },
       null,
@@ -413,7 +326,6 @@ try {
     ) + '\n',
   );
 } finally {
-  for (const ws of admissionSockets) ws.terminate();
   if (browser) await browser.close();
   await worker?.stop();
 }

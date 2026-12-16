@@ -3,6 +3,7 @@ import { Board } from './Board';
 import { ShipArt } from './ShipArt';
 import {
   SHIPS,
+  cells,
   randomFleet,
   validPlacement,
   type Fleet,
@@ -15,13 +16,14 @@ export function Placement({
   busy,
   onReady,
 }: {
-  draftKey: string;
+  draftKey?: string;
   locked?: Fleet;
   busy: boolean;
   onReady: (fleet: Fleet) => void;
 }) {
   const [fleet, setFleet] = useState<Fleet>(() => {
     try {
+      if (!draftKey) return [];
       const saved = JSON.parse(sessionStorage.getItem(draftKey) ?? '[]') as Fleet;
       if (
         Array.isArray(saved) &&
@@ -37,6 +39,7 @@ export function Placement({
   });
   useEffect(() => {
     try {
+      if (!draftKey) return;
       if (locked) sessionStorage.removeItem(draftKey);
       else sessionStorage.setItem(draftKey, JSON.stringify(fleet));
     } catch {
@@ -48,17 +51,21 @@ export function Placement({
   const vertical = fleet.find((ship) => ship.id === selected)?.vertical ?? reserveVertical;
   const [preview, setPreview] = useState<Placed | null>(null);
   const [message, setMessage] = useState(
-    'Drag a vessel onto the grid, or select a vessel and tap its starting cell.',
+    'Select a vessel and tap its starting cell, or hold and drag it onto the grid.',
   );
+  const layout = useRef<HTMLDivElement>(null);
   const board = useRef<HTMLDivElement>(null);
+  const hold = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const [held, setHeld] = useState<ShipId | null>(null);
   const drag = useRef<{
+    pointer: number;
+    armed: boolean;
     id: ShipId;
     x: number;
     y: number;
     moved: boolean;
     vertical: boolean;
   } | null>(null);
-  const ignoreClick = useRef(false);
   const active = SHIPS.find((s) => s.id === selected)!;
   function place(ship: Placed) {
     if (!validPlacement(ship, fleet)) {
@@ -73,17 +80,62 @@ export function Placement({
     const remaining = SHIPS.find((s) => !next.some((p) => p.id === s.id));
     if (remaining) setSelected(remaining.id);
   }
+  function cancelDrag() {
+    clearTimeout(hold.current);
+    drag.current = null;
+    setHeld(null);
+    setPreview(null);
+  }
+  useEffect(() => {
+    const area = layout.current!;
+    // Keep native scrolling and pinch zoom until a deliberate hold. Only a
+    // non-passive touchmove listener can cancel the browser's pan at that point.
+    function touchMove(e: TouchEvent) {
+      if (e.touches.length !== 1) cancelDrag();
+      else if (drag.current?.armed && e.cancelable) e.preventDefault();
+    }
+    function secondTouch(e: TouchEvent) {
+      if (e.touches.length > 1 && drag.current) cancelDrag();
+    }
+    area.addEventListener('touchmove', touchMove, { passive: false });
+    window.addEventListener('touchstart', secondTouch, { passive: true });
+    window.addEventListener('resize', cancelDrag);
+    return () => {
+      clearTimeout(hold.current);
+      area.removeEventListener('touchmove', touchMove);
+      window.removeEventListener('touchstart', secondTouch);
+      window.removeEventListener('resize', cancelDrag);
+    };
+  }, []);
+  useEffect(() => {
+    if (locked || busy) cancelDrag();
+  }, [locked, busy]);
   function pointerDown(e: PointerEvent<HTMLDivElement>) {
+    if (!e.isPrimary || drag.current) return cancelDrag();
     if (locked || busy || e.button !== 0) return;
     const el = (e.target as HTMLElement).closest<HTMLElement>('[data-ship]');
     const id = el?.dataset.ship as ShipId | undefined;
     if (!id) return;
     const existing = fleet.find((s) => s.id === id);
     const direction = existing?.vertical ?? vertical;
-    setSelected(id);
-    setVertical(direction);
-    drag.current = { id, x: e.clientX, y: e.clientY, moved: false, vertical: direction };
-    e.currentTarget.setPointerCapture(e.pointerId);
+    const pointer = e.pointerId;
+    const touch = e.pointerType === 'touch';
+    if (!touch) el?.setPointerCapture(pointer);
+    drag.current = {
+      pointer,
+      armed: !touch,
+      id,
+      x: e.clientX,
+      y: e.clientY,
+      moved: false,
+      vertical: direction,
+    };
+    if (touch)
+      hold.current = setTimeout(() => {
+        if (drag.current?.pointer !== pointer) return;
+        drag.current.armed = true;
+        setHeld(id);
+      }, 250);
   }
   function position(e: PointerEvent<HTMLDivElement>): Placed | null {
     const bounds = board.current?.getBoundingClientRect();
@@ -96,25 +148,28 @@ export function Placement({
     };
   }
   function move(e: PointerEvent<HTMLDivElement>) {
-    if (!drag.current) return;
-    if (Math.hypot(e.clientX - drag.current.x, e.clientY - drag.current.y) > 5)
+    if (!drag.current || drag.current.pointer !== e.pointerId) return;
+    if (
+      !drag.current.moved &&
+      Math.hypot(e.clientX - drag.current.x, e.clientY - drag.current.y) > 6
+    ) {
+      if (!drag.current.armed) return cancelDrag();
       drag.current.moved = true;
+      e.currentTarget.setPointerCapture(e.pointerId);
+    }
     if (drag.current.moved) {
-      setPreview(position(e));
+      const next = position(e);
+      if (next && (next.x !== preview?.x || next.y !== preview?.y)) setPreview(next);
       e.preventDefault();
     }
   }
   function up(e: PointerEvent<HTMLDivElement>) {
-    if (drag.current?.moved) {
+    if (drag.current?.pointer !== e.pointerId) return;
+    if (drag.current.moved && !busy && !locked) {
       const p = position(e);
       if (p) place(p);
-      ignoreClick.current = true;
-      setTimeout(() => {
-        ignoreClick.current = false;
-      }, 0);
     }
-    drag.current = null;
-    setPreview(null);
+    cancelDrag();
   }
   function rotate() {
     const existing = fleet.find((s) => s.id === selected);
@@ -130,14 +185,15 @@ export function Placement({
   }
   return (
     <div
+      ref={layout}
       className="placement-layout"
+      onContextMenu={(event) => {
+        if (drag.current) event.preventDefault();
+      }}
       onPointerDown={pointerDown}
       onPointerMove={move}
       onPointerUp={up}
-      onPointerCancel={() => {
-        drag.current = null;
-        setPreview(null);
-      }}
+      onPointerCancel={cancelDrag}
     >
       <div>
         <Board
@@ -150,8 +206,11 @@ export function Placement({
           preview={preview}
           validPreview={preview ? validPlacement(preview, fleet) : false}
           onCell={(cell) => {
-            if (ignoreClick.current) {
-              ignoreClick.current = false;
+            const occupied = fleet.find((ship) => cells(ship).includes(cell));
+            if (occupied) {
+              setSelected(occupied.id);
+              setVertical(occupied.vertical);
+              setMessage('Vessel selected. Tap an empty cell to move it, or rotate it here.');
               return;
             }
             const existing = fleet.find((s) => s.id === selected);
@@ -187,7 +246,7 @@ export function Placement({
               key={ship.id}
               data-ship={ship.id}
               aria-pressed={selected === ship.id}
-              className={`tray-ship ${selected === ship.id ? 'selected' : ''}`}
+              className={`tray-ship ${selected === ship.id ? 'selected' : ''} ${held === ship.id ? 'held' : ''}`}
               disabled={!!locked || busy}
               onClick={() => {
                 setSelected(ship.id);
@@ -215,7 +274,9 @@ export function Placement({
               disabled={busy}
               onClick={() => {
                 setFleet(randomFleet());
-                setMessage('Fleet randomized. Drag any vessel to adjust it before locking.');
+                setMessage(
+                  'Fleet randomized. Select a vessel to move or rotate it before locking.',
+                );
               }}
             >
               ⤨ Randomize Fleet

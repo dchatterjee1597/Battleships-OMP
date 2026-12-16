@@ -1,51 +1,80 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import type { Action, Snapshot } from '../shared/protocol';
 import { shipName, coordinate } from '../shared/game';
 import { Board } from './Board';
 import { Placement } from './Placement';
+import { SOLO_DRAFT } from './solo';
 export function Match({
+  rematch,
   state,
   send,
   busy,
+  reconnecting = false,
 }: {
+  rematch?: () => void;
   state: Snapshot;
   send: (a: Action) => void;
   busy: boolean;
+  reconnecting?: boolean;
 }) {
   const m = state.match!;
+  useEffect(() => {
+    window.scrollTo(0, 0);
+  }, [m.id, m.phase]);
   const id = state.me.id;
   const player = m.players.includes(id);
   const paused = Object.keys(m.disconnected).length > 0;
+  const timed = !!m.idleAt || paused;
   const [now, setNow] = useState(Date.now());
   useEffect(() => {
+    if (!timed) return;
     const offset = state.serverNow - Date.now();
     setNow(Date.now() + offset);
     const timer = setInterval(() => setNow(Date.now() + offset), 1000);
     return () => clearInterval(timer);
-  }, [state.serverNow]);
-  const name = (id: string) => state.users.find((u) => u.id === id)?.name ?? 'Captain';
+  }, [state.serverNow, timed]);
+  const remaining = m.idleAt && !paused ? Math.max(0, Math.ceil((m.idleAt - now) / 1000)) : null;
+  const clock =
+    remaining === null ? null : (
+      <small className={remaining <= 60 ? 'danger-text' : 'muted'}>
+        {m.phase === 'placement' ? 'Deployment' : 'Turn'} time left · {Math.floor(remaining / 60)}:
+        {String(remaining % 60).padStart(2, '0')}
+      </small>
+    );
+  const name = (id: string) =>
+    m.playerNames?.[id] ?? state.users.find((u) => u.id === id)?.name ?? 'Captain';
   const own = m.boards.find((b) => b.player === id);
   const enemy = m.boards.find((b) => b.player !== id)!;
   const [targets, setTargets] = useState<number[]>([]);
   const [salvo, setSalvo] = useState(false);
   const [confirming, setConfirming] = useState(false);
-  const myTurn = player && !paused && m.turn === id && m.phase === 'playing';
+  const myTurn = player && !paused && !reconnecting && m.turn === id && m.phase === 'playing';
+  const turnLabel = reconnecting
+    ? 'Reconnecting'
+    : paused
+      ? 'Match paused'
+      : myTurn
+        ? 'Your turn'
+        : 'Opponent’s turn';
   useEffect(() => {
     setTargets([]);
     setSalvo(false);
     setConfirming(false);
   }, [m.revision, m.phase, paused]);
-  function target(cell: number) {
-    setTargets((current) =>
-      current.includes(cell)
-        ? current.filter((c) => c !== cell)
-        : current.length < (salvo ? 3 : 1)
-          ? [...current, cell]
-          : salvo
-            ? current
-            : [cell],
-    );
-  }
+  const target = useCallback(
+    (cell: number) => {
+      setTargets((current) =>
+        current.includes(cell)
+          ? current.filter((c) => c !== cell)
+          : current.length < (salvo ? 3 : 1)
+            ? [...current, cell]
+            : salvo
+              ? current
+              : [cell],
+      );
+    },
+    [salvo],
+  );
   const spectators = state.users.filter(
     (u) => u.connected && u.activity === 'spectating' && u.matchId === m.id,
   );
@@ -90,23 +119,25 @@ export function Match({
               ? 'DEPLOYMENT STATUS'
               : 'FIRE CONTROL'}
       </span>
-      <h2 className={myTurn ? 'turn-active' : ''}>
+      <h2 aria-live="polite" className={myTurn ? 'turn-active' : ''}>
         {m.phase === 'finished'
           ? 'Engagement ended.'
-          : paused
-            ? 'Waiting for reconnection.'
-            : m.phase === 'placement'
-              ? 'Fleets deploying.'
-              : myTurn
-                ? 'YOUR TURN'
-                : player
-                  ? 'OPPONENT’S TURN'
-                  : `${name(m.turn)}’s turn`}
+          : reconnecting
+            ? 'Reconnecting…'
+            : paused
+              ? 'Waiting for reconnection.'
+              : m.phase === 'placement'
+                ? 'Fleets deploying.'
+                : myTurn
+                  ? 'YOUR TURN'
+                  : player
+                    ? 'OPPONENT’S TURN'
+                    : `${name(m.turn)}’s turn`}
       </h2>
       <p className="muted">
         {m.phase === 'finished'
-          ? 'The battle is resolved. Review the confirmed shots.'
-          : paused
+          ? 'Both fleets are visible. Review the final positions and shots.'
+          : paused || reconnecting
             ? 'Your fleets and turn are preserved until the reconnect window expires.'
             : m.phase === 'placement'
               ? 'Both captains are placing their fleets in secret.'
@@ -118,6 +149,7 @@ export function Match({
       </p>
       {player && m.phase === 'playing' && (
         <>
+          {clock}
           <div className="mode-toggle">
             <button
               aria-pressed={!salvo}
@@ -153,17 +185,48 @@ export function Match({
           </div>
           <div className="fire-dock">
             <div>
-              <small>{salvo ? 'SALVO TARGETS' : 'SELECTED TARGET'}</small>
-              <strong>
-                {targets.length ? targets.map(coordinate).join(' · ') : 'Choose your waters'}
+              <small className="dock-label">{salvo ? 'SALVO TARGETS' : 'SELECTED TARGET'}</small>
+              <div className="dock-turn">
+                {turnLabel}
+                {!reconnecting && remaining !== null && (
+                  <span className={remaining <= 60 ? 'danger-text' : ''}>
+                    {' '}
+                    · {Math.floor(remaining / 60)}:{String(remaining % 60).padStart(2, '0')}
+                  </span>
+                )}
+              </div>
+              <strong aria-live="polite">
+                {targets.length
+                  ? targets.map(coordinate).join(' · ')
+                  : myTurn
+                    ? salvo
+                      ? 'Choose 3 targets'
+                      : 'Choose your waters'
+                    : reconnecting || paused
+                      ? 'Waiting for connection'
+                      : 'Awaiting shot'}
               </strong>
             </div>
+            <button
+              className="dock-salvo"
+              aria-label={salvo ? 'Normal Shot' : 'Salvo ×3'}
+              disabled={!myTurn || busy || !!own!.cooldown}
+              aria-pressed={salvo}
+              onClick={() => {
+                setSalvo(!salvo);
+                setTargets([]);
+              }}
+            >
+              {salvo ? 'Normal' : 'Salvo'}
+              <small>{salvo ? '1 shot' : own!.cooldown ? `in ${own!.cooldown}` : 'Ready'}</small>
+            </button>
             <button
               className="primary"
               disabled={busy || !myTurn || targets.length !== (salvo ? 3 : 1)}
               onClick={() => send({ type: 'fire', match: m.id, revision: m.revision, targets })}
             >
-              {busy ? 'Sending…' : salvo ? 'Fire Salvo' : 'Fire'} <span aria-hidden="true">↗</span>
+              {busy && !reconnecting ? 'Sending…' : salvo ? 'Fire Salvo' : 'Fire'}{' '}
+              <span aria-hidden="true">↗</span>
             </button>
           </div>
         </>
@@ -201,13 +264,16 @@ export function Match({
                 ? 'Fleet deployment.'
                 : 'Awaiting deployment.'
               : m.phase === 'finished'
-                ? 'Engagement complete.'
+                ? 'Match outcome.'
                 : player
                   ? 'Battle underway.'
                   : 'Battle observation.'}
           </h1>
+          {clock}
         </div>
-        <span className="badge lavender">{player ? 'Captain' : 'Spectator'} · Private room</span>
+        <span className="badge lavender">
+          {player ? 'Captain' : 'Spectator'} · {rematch ? 'Single Player' : 'Multiplayer'}
+        </span>
         {!player && (
           <button
             className="secondary"
@@ -253,9 +319,11 @@ export function Match({
               ? 'The reconnect window expired.'
               : m.reason === 'fleet destroyed'
                 ? 'Fleet destroyed. All five vessels sunk.'
-                : m.reason?.includes('disconnected')
-                  ? 'Match forfeited after a player disconnected.'
-                  : 'Match forfeited.'}{' '}
+                : m.reason === 'turn timed out'
+                  ? 'Match forfeited after five minutes without a shot.'
+                  : m.reason?.includes('disconnected')
+                    ? 'Match forfeited after a player disconnected.'
+                    : 'Match forfeited.'}{' '}
             {m.boards.reduce((sum, b) => sum + b.turns, 0)} firing turns ·{' '}
             {m.boards.reduce((sum, b) => sum + b.shots.length, 0)} shots.
           </p>
@@ -265,10 +333,18 @@ export function Match({
               disabled={busy}
               onClick={() => send({ type: 'lobby', match: m.id })}
             >
-              Return to Lobby →
+              {rematch ? 'Back to home' : 'Return to Lobby →'}
             </button>
           )}
-          <small>This match’s viewers return to the lobby automatically within 15 seconds.</small>
+          {rematch ? (
+            <button className="secondary" onClick={rematch}>
+              Play again
+            </button>
+          ) : player ? (
+            <small>Both fleets are revealed. Return to the lobby when you’re ready.</small>
+          ) : (
+            <small>You’ll return to the lobby when both captains leave this screen.</small>
+          )}
         </section>
       )}
       <div className="match-layout">
@@ -297,32 +373,43 @@ export function Match({
               </small>
             </div>
           ))}
-          <span className="eyebrow spectator-label">SPECTATORS · {spectators.length}</span>
-          <div className="spectator-list">
-            {spectators.length ? (
-              spectators.map((u) => (
-                <div className="spectator-name" key={u.id}>
-                  <i className="presence-dot available" />
-                  {u.name}
-                </div>
-              ))
-            ) : (
-              <p className="muted small">Just the two captains.</p>
-            )}
-          </div>
-          <div className="privacy-note">
-            ◈
-            <p>
-              Hidden fleets stay hidden.
-              <br />
-              Every spectator sees only confirmed shots.
-            </p>
-          </div>
+          {rematch ? (
+            <div className="privacy-note">
+              <p>
+                Mariner follows a fixed search pattern and responds to hits. Only confirmed shots
+                guide its next move. You fire first.
+              </p>
+            </div>
+          ) : (
+            <>
+              <span className="eyebrow spectator-label">SPECTATORS · {spectators.length}</span>
+              <div className="spectator-list">
+                {spectators.length ? (
+                  spectators.map((u) => (
+                    <div className="spectator-name" key={u.id}>
+                      <i className="presence-dot available" />
+                      {u.name}
+                    </div>
+                  ))
+                ) : (
+                  <p className="muted small">Just the two captains.</p>
+                )}
+              </div>
+              <div className="privacy-note">
+                ◈
+                <p>
+                  {m.phase === 'finished'
+                    ? 'Both fleets are now visible to everyone in this match.'
+                    : 'Until the match ends, spectators see only confirmed shots.'}
+                </p>
+              </div>
+            </>
+          )}{' '}
         </details>
         {m.phase === 'placement' && player ? (
           <div className="deployment-main">
             <Placement
-              draftKey={`battleships-fleet:${id}:${m.id}`}
+              draftKey={rematch ? SOLO_DRAFT : `battleships-fleet:${id}:${m.id}`}
               locked={own?.fleet}
               busy={busy || paused}
               onReady={(fleet) => send({ type: 'fleet', match: m.id, fleet })}
@@ -345,14 +432,23 @@ export function Match({
                     subtitle={
                       player
                         ? i === 0
-                          ? 'ENEMY WATERS / TARGET GRID'
-                          : 'YOUR FLEET / DEFENSIVE GRID'
-                        : 'PUBLIC WATERS / OBSERVATION ONLY'
+                          ? m.phase === 'finished'
+                            ? 'OPPONENT’S FLEET / FINAL POSITIONS'
+                            : 'ENEMY WATERS / TARGET GRID'
+                          : m.phase === 'finished'
+                            ? 'YOUR FLEET / FINAL POSITIONS'
+                            : 'YOUR FLEET / DEFENSIVE GRID'
+                        : m.phase === 'finished'
+                          ? 'FLEET / FINAL POSITIONS'
+                          : 'PUBLIC WATERS / OBSERVATION ONLY'
                     }
                     shots={board.shots}
                     fleet={board.fleet}
+                    fleetLabel={
+                      board.player === id ? 'Your fleet' : name(board.player) + '’s fleet'
+                    }
                     interactive={player && i === 0 && myTurn && !busy}
-                    targets={i === 0 ? targets : []}
+                    targets={i === 0 ? targets : undefined}
                     onCell={target}
                   />
                   <div className="fleet-status">

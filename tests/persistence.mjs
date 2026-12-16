@@ -60,48 +60,30 @@ try {
   assert.equal(seeded.status, 200);
   await worker.stop();
   await start();
-  const admin = await call('/admin/login', { passphrase: 'local-test-admin-not-for-production' });
   const oldSession = await call('/session', undefined, 'tideline_device=' + oldCredential);
-  assert.equal(oldSession.data.user.name, 'José');
-  const migrated = await call('/admin/users', undefined, admin.cookie);
-  assert.deepEqual(
-    migrated.data.users.map((u) => u.name),
-    ['José', 'José 3', 'José 2'],
-  );
-  const origin = `http://${worker.address}:${worker.port}`;
+  assert.equal(oldSession.data.user, null);
+  const device = await call('/join', { name: 'José' });
+  const session = await call('/session', undefined, device.cookie);
+  assert.equal(session.data.user.name, 'José');
+  assert.deepEqual(Object.keys(session.data.user).sort(), ['id', 'name']);
+  await worker.stop();
+  await start();
+  const restored = await call('/session', undefined, device.cookie);
+  assert.deepEqual(restored.data, session.data);
+  const origin = 'http://' + worker.address + ':' + worker.port;
   const duplicate = await fetch(origin + '/api/join', {
     method: 'POST',
     headers: { Origin: origin, 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      name: 'JOSE\u0301',
-      invite: 'local-test-invite-not-for-production-1234',
-    }),
+    body: JSON.stringify({ name: 'JOSE\u0301' }),
   });
   assert.equal(duplicate.status, 409);
-  const device = await call('/join', {
-    name: 'Persistence captain',
-    invite: 'local-test-invite-not-for-production-1234',
-  });
-  const pending = await call('/session', undefined, device.cookie);
-  assert.equal(pending.data.user.status, 'pending');
-  await call('/admin/decision', { id: pending.data.user.id, action: 'approve' }, admin.cookie);
+  await call('/leave', { id: restored.data.user.id }, device.cookie);
   await worker.stop();
-
   await start();
-  const restored = await call('/session', undefined, device.cookie);
-  assert.equal(restored.data.user.id, pending.data.user.id);
-  assert.equal(restored.data.user.status, 'approved');
-  const listing = await call('/admin/users', undefined, admin.cookie);
-  assert.equal(listing.data.users[0].connected, false);
-  assert.equal(JSON.stringify(listing.data).includes('credentialHash'), false);
-  await call('/admin/decision', { id: pending.data.user.id, action: 'revoke' }, admin.cookie);
-  await worker.stop();
-
-  await start();
-  const revoked = await call('/session', undefined, device.cookie);
-  assert.equal(revoked.data.user.status, 'revoked');
+  assert.equal((await call('/session', undefined, device.cookie)).data.user, null);
+  await call('/join', { name: 'José' });
   console.log(
-    'PASS: approval, admin session, identity and revocation survive two real Worker restarts.',
+    'PASS: legacy isolation, temporary guest sessions, name uniqueness and leave across restarts.',
   );
 } finally {
   try {

@@ -6,7 +6,6 @@
   "scripts": {
     "format": "prettier --write src tests scripts *.json *.jsonc *.ts *.md index.html",
     "format:check": "prettier --check src tests scripts *.json *.jsonc *.ts *.md index.html",
-    "setup": "node scripts/setup.mjs",
     "dev": "npm run build && wrangler dev --port 8787",
     "dev:ui": "vite --host 127.0.0.1",
     "typecheck": "tsc --noEmit",

@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased — public play
+
+- Add a read-only owner log, plaintext reports, daily usage controls and per-location rate limits.
+- Start guests Not Ready, preserve readiness on reconnect, release inactive lobby places after one hour and keep Single Player accessible on connection loss.
+
+- Replace device approvals, invitation links and the console with optional guest callsigns, temporary sessions and explicit leave.
+- Expand the ready room to 64 places and 12 simultaneous multiplayer matches. Isolate the public room from old records and serve static pages without invoking the game Worker.
+- Add local Single Player with deterministic reactive targeting, salvos, results, same-tab recovery and replay.
+- Make touch placement scrollable, keep mobile challenges and firing status in view, and protect spectator outcomes during disconnections and app switching.
+- Reveal both fleets at the end of combat. Let captains leave the outcome independently and return spectators to the lobby when the last captain leaves.
+
 ## 1.1.0 — 2026-10-04
 
 - Support four independent simultaneous matches in the existing community Durable Object, with a shared lobby, explicit spectator selection, match-scoped actions, private snapshots and local cleanup.

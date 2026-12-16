@@ -6,6 +6,7 @@ export const usernameSchema = z
   .normalize('NFC')
   .min(2)
   .max(20)
+  .regex(/[\p{L}\p{N}]/u)
   .regex(
     /^[\p{L}\p{M}\p{N} ._'’-]+$/u,
     'Use letters, numbers, spaces, apostrophes, dots, underscores or hyphens.',
@@ -20,6 +21,10 @@ const placementSchema = z
   })
   .strict();
 export const actionSchema = z.discriminatedUnion('type', [
+  z
+    .object({ type: z.literal('viewing'), match: z.string().max(64), visible: z.boolean() })
+    .strict(),
+  z.object({ type: z.literal('active') }).strict(),
   z.object({ type: z.literal('spectate'), match: z.string().max(64) }).strict(),
   z.object({ type: z.literal('leaveSpectating') }).strict(),
   z.object({ type: z.literal('ready'), ready: z.boolean() }).strict(),
@@ -47,10 +52,11 @@ export const actionSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('lobby'), match: z.string().max(64) }).strict(),
 ]);
 export type Action = z.infer<typeof actionSchema>;
-export type AccessStatus = 'pending' | 'approved' | 'denied' | 'revoked';
-export type Identity = { id: string; name: string; status: AccessStatus };
-export const MAX_PLAYERS = 25;
-export const MAX_MATCHES = 4;
+export type Identity = { id: string; name: string };
+export const MAX_PLAYERS = 64;
+export const MAX_MATCHES = 12;
+export const GUEST_TTL = 180_000;
+export const IDLE_MS = 300_000;
 export const RECONNECT_MS = 90_000;
 export type PublicUser = {
   id: string;
@@ -90,12 +96,12 @@ export type MatchView = {
   events: string[];
   winner?: string;
   reason?: string;
-  resetAt?: number;
+  playerNames?: Record<string, string>;
+  idleAt?: number;
   disconnected: Record<string, number>;
 };
 export type Snapshot = {
   type: 'snapshot';
-  version: number;
   serverNow: number;
   me: Identity;
   users: PublicUser[];
@@ -103,6 +109,11 @@ export type Snapshot = {
   match: MatchView | null;
   matches: MatchSummary[];
   capacity: Capacity;
+  idleWarning?: boolean;
   notice: string;
 };
-export type ServerMessage = Snapshot | { type: 'error'; message: string } | { type: 'superseded' };
+export type ServerMessage =
+  | Snapshot
+  | { type: 'error'; message: string }
+  | { type: 'superseded' }
+  | { type: 'review'; match: string };

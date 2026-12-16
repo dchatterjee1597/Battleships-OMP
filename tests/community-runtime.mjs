@@ -1,6 +1,6 @@
 // Isolated real Worker / SQLite / WebSocket tests, including a real 90-second alarm.
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+
 import { createTestState } from './test-state.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { unstable_dev } from 'wrangler';
@@ -22,38 +22,16 @@ let origin;
 const sockets = [];
 const ids = ['carrier', 'battleship', 'cruiser', 'submarine', 'destroyer'];
 const fleet = ids.map((id, y) => ({ id, x: 0, y, vertical: false }));
-const credentials = Array.from({ length: 300 }, (_, i) => (i + 1).toString(16).padStart(64, '0'));
-const hash = (value) => createHash('sha256').update(value).digest('hex');
-const legacy = {
-  version: 30,
-  notice: '',
-  challenges: [],
-  users: credentials.map((key, i) => ({
-    id: `u${i}`,
-    name: `Runtime ${i}`,
-    status: 'approved',
-    credentialHash: hash(key),
-    ready: true,
-    connection: i < 2 ? `old${i}` : null,
-    created: 1,
-  })),
-  match: {
-    id: 'legacy-match',
-    players: ['u0', 'u1'],
-    phase: 'playing',
-    turn: 'u0',
-    revision: 2,
-    boards: Object.fromEntries(
-      ['u0', 'u1'].map((id) => [id, { fleet, shots: [], turns: 0, cooldown: 2 }]),
-    ),
-    events: ['Legacy match restored.'],
-  },
-};
-
-async function start(fixture = false) {
-  worker = await unstable_dev(fixture ? 'tests/fixtures/legacy-room.ts' : 'src/server/index.ts', {
+const cookies = [];
+const cookie = (i) => cookies[i];
+const passphrase = crypto.randomUUID();
+const places = 64;
+const matches = 12;
+async function start() {
+  worker = await unstable_dev('src/server/index.ts', {
     ...options,
-    config: fixture ? 'tests/legacy.wrangler.jsonc' : 'tests/wrangler.jsonc',
+    vars: { ADMIN_PASSPHRASE: passphrase },
+    config: 'tests/wrangler.jsonc',
   });
   origin = `http://${worker.address}:${worker.port}`;
 }
@@ -65,13 +43,18 @@ async function stop() {
 async function api(path, data, cookie = '', status = 200) {
   const response = await fetch(`${origin}/api${path}`, {
     method: data === undefined ? 'GET' : 'POST',
-    headers: { Origin: origin, Cookie: cookie, 'Content-Type': 'application/json' },
+    headers: {
+      Origin: origin,
+      Cookie: cookie,
+      'Content-Type': 'application/json',
+      'CF-Connecting-IP': '192.0.2.' + (cookies.length + 1),
+    },
     ...(data === undefined ? {} : { body: JSON.stringify(data) }),
   });
   assert.equal(response.status, status, `${path}: ${response.status}`);
   return { data: await response.json(), cookie: response.headers.get('set-cookie')?.split(';')[0] };
 }
-const cookie = (i) => `tideline_device=${credentials[i]}`;
+
 async function until(fn, timeout = 8000) {
   const end = Date.now() + timeout;
   while (Date.now() < end) {
@@ -134,14 +117,18 @@ async function match(a, b) {
 }
 
 try {
-  await start(true);
-  const seeded = await fetch(origin, { method: 'POST', body: JSON.stringify(legacy) });
-  assert.equal(seeded.status, 200);
-  await stop();
   await start();
-  const admin = await api('/admin/login', { passphrase: 'local-test-admin-not-for-production' });
-  assert.equal((await api('/admin/users', undefined, admin.cookie)).data.users.length, 300);
-  const limited = await open(299);
+  for (let i = 0; i <= places + 1; i++)
+    cookies.push((await api('/join', { name: 'Runtime ' + i })).cookie);
+  const day = new Date(Date.now() + 330 * 60000).toISOString().slice(0, 10);
+  const dashboard = async () => (await api('/owner', { passphrase, day })).data;
+  await api('/owner', { passphrase: 'wrong', day }, '', 403);
+  await api('/report', { text: 'x'.repeat(1001) }, '', 400);
+  await api('/report', { text: ' '.repeat(50) }, '', 400);
+  await api('/report', { text: '<test>' + 'x'.repeat(994) }, cookie(0));
+  await api('/solo', { name: 'Runtime 0', started: true });
+  assert.equal((await dashboard()).reports[0].text.length, 1000);
+  const limited = await open(places + 1);
   let closeCode;
   limited.ws.once('close', (code) => {
     closeCode = code;
@@ -158,37 +145,50 @@ try {
   assert.equal(closeCode, 4008);
   console.log('PASS: rejected frames count toward the shared limit without sending snapshots.');
   const people = [];
-  for (let i = 0; i < 25; i++) people.push(await open(i));
-  assert.equal(people[0].state.match.id, 'legacy-match');
-  await until(() => Object.keys(people[0].state.match.disconnected).length === 0);
+  for (let i = 0; i < places; i++) people.push(await open(i));
+  for (const guest of people.slice(0, 26)) {
+    assert.equal(guest.state.users.find((u) => u.id === guest.state.me.id).ready, false);
+    await command(guest, { type: 'ready', ready: true });
+  }
+  const a = await match(people[0], people[1]);
+  const log = await dashboard();
+  assert.equal(log.visits.find((v) => v.name === 'Runtime 0').multi, 1);
+  assert.equal(log.visits.find((v) => v.name === 'Runtime 0').solo, 1);
+  assert.equal(log.visits.find((v) => v.name === 'Runtime 1').multi, 1);
+  assert.equal(log.visits.find((v) => v.name === 'Runtime 2').multi, 0);
+  assert.equal(log.errors.length, 0);
+  assert.ok(log.usage.writes > 0);
+  assert.equal(JSON.stringify(people[0].state).includes('<test>'), false);
+  const id = (i) => people[i].state.me.id;
   assert.deepEqual(people[0].state.match.boards[0].fleet, fleet);
   assert.equal(people[0].state.match.boards[1].fleet, undefined);
-  assert.equal((await api('/session', undefined, cookie(25))).data.capacity.canConnect, false);
-  await open(25, 429);
+  assert.equal((await api('/session', undefined, cookie(places))).data.capacity.canConnect, false);
+  await open(places, 429);
+  await api('/join', { name: 'Overflow' }, '', 429);
+  await api('/leave', { id: id(0) }, cookie(0), 409);
   people[0].ws.close();
-  await until(() => people[1].state.match.disconnected.u0);
-  assert.equal((await api('/session', undefined, cookie(25))).data.capacity.canConnect, false);
+  await until(() => people[1].state.match.disconnected[id(0)]);
+  assert.equal((await api('/session', undefined, cookie(places))).data.capacity.canConnect, false);
   people[0] = await open(0);
   const old = people[1];
   people[1] = await open(1);
   await until(() => old.messages.some((m) => m.type === 'superseded'));
   old.ws.close();
   assert.deepEqual(people[1].state.match.disconnected, {});
-  const a = 'legacy-match';
   const b = await match(people[2], people[3]);
-  await match(people[4], people[5]);
-  await match(people[6], people[7]);
-  await command(people[8], { type: 'challenge', target: 'u9' }, true);
-  await command(people[8], { type: 'spectate', match: a });
-  await command(people[9], { type: 'spectate', match: b });
+  for (let i = 4; i < matches * 2; i += 2) await match(people[i], people[i + 1]);
+  await command(people[24], { type: 'challenge', target: id(25) }, true);
+  await command(people[24], { type: 'spectate', match: a });
+  await command(people[25], { type: 'spectate', match: b });
+  const shooter = people[0].state.match.turn === id(0) ? people[0] : people[1];
   await command(
     people[0],
     { type: 'fire', match: b, revision: people[2].state.match.revision, targets: [0] },
     true,
   );
   await delay(100);
-  const otherCount = people[9].messages.length;
-  await command(people[0], {
+  const otherCount = people[25].messages.length;
+  await command(shooter, {
     type: 'fire',
     match: a,
     revision: people[0].state.match.revision,
@@ -196,38 +196,51 @@ try {
   });
   await delay(200);
   assert.equal(
-    people[9].messages.length,
+    people[25].messages.length,
     otherCount,
     'Other match spectator received an unrelated shot update',
   );
   assert.equal(
-    people[8].state.match.boards.some((board) => board.fleet),
+    people[24].state.match.boards.some((board) => board.fleet),
     false,
   );
-  assert.equal(people[10].state.match, null);
-  await command(people[8], { type: 'leaveSpectating' });
-  await command(people[8], { type: 'spectate', match: b });
+  assert.equal(people[26].state.match, null);
+  await command(people[24], { type: 'leaveSpectating' });
+  await command(people[24], { type: 'spectate', match: b });
   people[0].ws.close();
-  await until(() => people[1].state.match.disconnected.u0);
-  const deadline = people[1].state.match.disconnected.u0;
+  await until(() => people[1].state.match.disconnected[id(0)]);
+  const deadline = people[1].state.match.disconnected[id(0)];
   const frozenB = structuredClone(people[2].state.match);
   console.log(
-    'PASS: legacy conversion, 300 approvals, admission/takeover, four matches and wire isolation. Waiting for the real 90-second alarm.',
+    'PASS: 64 places, admission/takeover, 12 matches and wire isolation. Waiting for the real 90-second alarm.',
   );
   await until(() => people[1].state.match?.phase === 'finished', 100_000);
   assert.ok(Date.now() >= deadline, 'Forfeit happened before the deadline');
-  assert.equal(people[1].state.match.winner, 'u1');
+  assert.equal(people[1].state.match.winner, id(1));
+  assert.deepEqual(
+    people[1].state.match.boards.map((board) => board.fleet),
+    [fleet, fleet],
+  );
   assert.deepEqual(people[2].state.match, frozenB);
   await command(people[1], { type: 'lobby', match: a });
-  people[25] = await open(25);
-  assert.equal(people[25].state.capacity.used, 25);
+  people[places] = await open(places);
+  assert.equal(people[places].state.capacity.used, places);
   // Restore a live second match across an actual Worker restart, retaining its grace deadline.
   people[2].ws.close();
-  await until(() => people[3].state.match.disconnected.u2);
-  const restartDeadline = people[3].state.match.disconnected.u2;
+  await until(() => people[3].state.match.disconnected[id(2)]);
+  const restartDeadline = people[3].state.match.disconnected[id(2)];
   await stop();
   await start();
-  assert.equal((await api('/admin/users', undefined, admin.cookie)).data.users.length, 300);
+
+  assert.equal((await dashboard()).reports[0].name, 'Runtime 0');
+  const reviewer = await open(0);
+  assert.equal(reviewer.state.match.id, a);
+  assert.deepEqual(
+    reviewer.state.match.boards.map((board) => board.fleet),
+    [fleet, fleet],
+  );
+  await command(reviewer, { type: 'lobby', match: a });
+  assert.equal(reviewer.state.match, null);
   const resumed2 = await open(2);
   assert.equal(resumed2.state.match.id, b);
   const resumed3 = await open(3);
@@ -236,29 +249,14 @@ try {
     resumed3.state.match.boards,
     frozenB.boards.map((board) => {
       const { fleet: _fleet, ...publicBoard } = board;
-      return board.player === 'u3' ? { ...publicBoard, fleet } : publicBoard;
+      return board.player === id(3) ? { ...publicBoard, fleet } : publicBoard;
     }),
   );
   assert.ok(Date.now() < restartDeadline);
-  await api('/admin/decision', { id: 'u2', action: 'revoke' }, admin.cookie);
+  await command(resumed2, { type: 'forfeit', match: b });
   await until(() => resumed3.state.match.phase === 'finished');
-  assert.equal(resumed3.state.match.winner, 'u3');
-  await stop();
-  await start(true);
-  const { rows, records } = await (await fetch(origin)).json();
-  assert.equal(rows.length, 2);
-  assert.deepEqual(JSON.parse(rows.find((row) => row.id === 2).value), legacy);
-  const stored = JSON.parse(rows.find((row) => row.id === 1).value);
-  assert.equal(stored.schemaVersion, 3);
-  assert.equal(stored.users, undefined);
-  assert.equal(records.filter((row) => row.kind === 'user').length, 300);
-  assert.equal(
-    JSON.parse(records.find((row) => row.kind === 'user' && row.id === 'u2').value).status,
-    'revoked',
-  );
-  console.log(
-    'PASS: real timeout, match-local cleanup, recovery across restart, immediate revocation and immutable legacy backup.',
-  );
+  assert.equal(resumed3.state.match.winner, id(3));
+  console.log('PASS: real timeout, match-local cleanup and recovery across restart.');
 } finally {
   try {
     await stop();
